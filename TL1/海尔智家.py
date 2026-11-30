@@ -1,222 +1,479 @@
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-=====================================================================
+================================================================================
               海尔智家 (Haier) V2.0
-=====================================================================
-【 使用说明 】海尔智家APP
-1. 环境变量名：hr_gpt
-2. 变量值格式：备注#accountToken#userId (过期了只更换accountToken )
-3. 多账号支持：使用 & 符号分割
-4. 定时 cron 6 9 * * * 每天一次自行修改
-=====================================================================
-"""
+================================================================================
 
+【变量】
+    hr_gpt = 备注#accessToken#userId
+       都从抓包请求头里取：
+       也兼容：备注#accessToken（userId 用内置默认值 1183850850）
+       多账号：& 或换行分隔
+
+【说明】
+    签到奖励：7 天一个周期，共 25 海贝
+      第1天1 / 第2天3 / 第3天1 / 第4天2 / 第5天5 / 第6天3 / 第7天10
+
+【定时】
+    cron: 0 9 * * *
+
+================================================================================
+"""
 import os
-import requests
+import re
+import sys
 import time
 import json
+import hashlib
 
-# ================================================================
-# ⚙️ 脚本内置默认参数 (若App强制升级导致失效，在此修改版本号即可)
-# ================================================================
-DEFAULT_APP_ID = "MB-UZHSH-0001"
-DEFAULT_CLIENT_ID = "ADB9BD55-6F77-4128-91F8-F571A81E5153"
-DEFAULT_VERSION = "10.20.0"
-DEFAULT_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Hainer/Haier Simulation/Nebula App/Uplus Nebula mPaaSClient"
+import requests
 
-def send_notify(title, content):
+ENV_NAME = 'hr_gpt'
+APP_ID = 'MB-UZHSH-0001'
+DEFAULT_CLIENT_ID = 'ADB9BD55-6F77-4128-91F8-F571A81E5153'
+APP_KEY = 'f50c76fbc8271d361e1f6b5973f54585'
+
+SIGN_URL = 'https://zj.haier.net/api-gw/zjBaseServer/daily/sign'
+STATUS_URL = 'https://zj.haier.net/api-gw/zjBaseServer/daily/getSignStatus'
+BEI_URL = 'https://hzy.haier.com/vipCode/integralCenter/getHaiBeiCount'
+
+# 浏览任务
+SVC_BASE = 'https://service.haiersmarthomes.com'
+SVC_TASK_URL = SVC_BASE + '/entranceapi/growthRecord/saveTaskComplete'
+SVC_PAGE = SVC_BASE + '/app/index.html'
+HZY_TASK_LIST = 'https://hzy.haier.com/vipCode/taskCenter_fufei/getGrowthTaskList'
+USER_ID_DEFAULT = '1183850850'
+# cdpPlatform 成长任务网关（仓库版验证可用）
+CDP_KAFKA = 'https://hzy.haier.com/vipCode/cdpPlatform/sendKafkaByMemberActive'
+GRADE_URL = 'https://hzy.haier.com/vipCode/taskCenter_fufei/getGradeByGrowthValue'
+
+# linkcook（冰箱 AI 食材管理）签名
+LC_BASE = 'https://fridge.linkcook.cn'
+LC_KEY = '123e1ad7a6bf77ef293f29debd7c0188'
+LC_SYS = 'QD-HAIER-APP'
+FAMILY_ID_DEFAULT = '736249854056000000'
+
+UA = 'Uplus/10.20.0 (iPhone; iOS 16.3; Scale/3.00)'
+NOTIFY_TITLE = '海尔智家签到 🌊'
+
+_ACC = None
+
+
+def log(*a):
+    tag = '[%s] ' % _ACC['name'] if _ACC else ''
+    print(tag + ' '.join(str(x) for x in a), flush=True)
+
+
+def mask(s):
+    s = str(s or '')
+    return s[:8] + '****' + s[-4:] if len(s) > 16 else s
+
+
+# ==================== 账号解析 ====================
+def parse_entries():
+    """备注#accessToken#userId  或  备注#accessToken"""
+    raw = (os.environ.get(ENV_NAME) or '').strip()
+    if not raw:
+        return []
+    out = []
+    for line in re.split(r'[&\n]+', raw):
+        line = line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split('#')]
+        if len(parts) >= 3:
+            name, tok, cid = parts[0], parts[1], parts[2]
+        elif len(parts) == 2:
+            name, tok, cid = parts[0], parts[1], DEFAULT_CLIENT_ID
+        else:
+            name, tok, cid = '账号%d' % (len(out) + 1), parts[0], DEFAULT_CLIENT_ID
+        if not tok:
+            continue
+        out.append({'name': name or '账号%d' % (len(out) + 1),
+                    'token': tok, 'client_id': cid})
+    return out
+
+
+# ==================== HTTP ====================
+def headers(acc, with_web=False):
+    h = {
+        'accountToken': acc['token'],
+        'accessToken': acc['token'],
+        'appId': APP_ID,
+        'clientId': acc['client_id'],
+        'Content-Type': 'application/json',
+        'Accept': '*/*',
+        'User-Agent': UA,
+        'Accept-Language': 'zh-Hans-CN;q=1',
+        'sourceClient': '1',
+        'grayMode': 'false',
+        'timestamp': str(int(time.time() * 1000)),
+        'appVersion': '10.20.0',
+    }
+    if with_web:
+        h.update({'appKey': APP_KEY,
+                  'Origin': 'https://zjrs.haier.net',
+                  'Referer': 'https://zjrs.haier.net/'})
+    return h
+
+
+def get_sign_status(acc):
     try:
-        from notify import send
-        send(title, content)
+        r = requests.get(STATUS_URL, headers=headers(acc, with_web=True), timeout=20)
+        j = r.json()
+        if str(j.get('retCode')) == '00000':
+            return j.get('data') or {}
+        log('   ⚠️ 查询状态失败：%s' % (j.get('retInfo') or j.get('retCode')))
+    except Exception as e:
+        log('   ⚠️ 查询异常：%s' % str(e)[:80])
+    return None
+
+
+def do_sign(acc):
+    try:
+        r = requests.post(SIGN_URL, headers=headers(acc), data=b'{}', timeout=20)
+        return r.json()
+    except Exception as e:
+        return {'retCode': '-999', 'retInfo': str(e)[:100]}
+
+
+def get_beicount(acc):
+    try:
+        url = '%s?vipCode_domainName=Haier&vipCode_ssotoken=%s' % (BEI_URL, acc['token'])
+        r = requests.post(url, headers={'Content-Type': 'application/x-www-form-urlencoded'},
+                          timeout=20)
+        j = r.json()
+        if j.get('isSuccess'):
+            return j.get('data')
     except Exception:
         pass
+    return None
 
-def log(msg):
-    print(f"[{time.strftime('%H:%M:%S')}] {msg}")
 
-def run_task(acc_str):
-    try:
-        p = acc_str.split('#')
-        if len(p) < 3:
-            log(f"❌ 账号配置解析失败: '{acc_str}' 格式错误")
-            return f"👤 **{p[0]}**\n❌ 变量格式错误 (需 备注#Token#UserId)\n\n"
-        remark, token, userid = p[0], p[1], p[2]
-    except Exception:
-        return ""
+# ==================== 浏览任务 ====================
+def svc_headers(acc):
+    """居家服务板块任务接口的专用头"""
+    return {
+        'Content-Type': 'application/json',
+        'Accept': '*/*',
+        'Accept-Language': 'zh-Hans-CN;q=1',
+        'User-Agent': UA,
+        'token': acc['token'],
+        'x-service-token': acc['token'],
+    }
 
-    log(f"================== 👤 开始同步账号 [{remark}] ==================")
 
-    headers_form = {
+def cdp_headers():
+    return {
         'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
         'Origin': 'null',
         'Accept': 'application/json, text/plain, */*',
-        'User-Agent': DEFAULT_UA,
+        'User-Agent': UA,
         'Connection': 'keep-alive',
-        'Accept-Language': 'zh-CN,zh-Hans;q=0.9'
+        'Accept-Language': 'zh-CN,zh-Hans;q=0.9',
     }
 
-    # =================================================================
-    # 📑 1. 海贝签到逻辑
-    # =================================================================
-    sign_msg = ""
-    try:
-        sign_url = "https://zj.haier.net/api-gw/zjBaseServer/daily/sign"
-        h_sign = {
-            'accountToken': token,
-            'appId': DEFAULT_APP_ID,
-            'appVersion': DEFAULT_VERSION,
-            'clientId': DEFAULT_CLIENT_ID,
-            'Content-Type': 'application/json',
-            'User-Agent': DEFAULT_UA
-        }
-        res_sign = requests.post(sign_url, headers=h_sign, json={}, timeout=15).json()
-        if res_sign.get("retCode") == "00000":
-            hb = res_sign.get("data", {}).get("haibeiCount", 0)
-            sign_msg = f"+{hb} 贝"
-            log(f"🎁 海贝签到成功: {sign_msg}")
-        else:
-            sign_msg = res_sign.get("retInfo") or "已签到"
-            log(f"🎁 海贝签到结果: {sign_msg}")
-    except Exception as e:
-        sign_msg = "异常"
-        log(f"❌ 海贝签到异常: {str(e)}")
 
-    # =================================================================
-    # 📑 2. 成长中心来访与签到 (cdpPlatform 网关)
-    # =================================================================
-    growth_msg = "完成"
-    try:
-        kafka_url = "https://hzy.haier.com/vipCode/cdpPlatform/sendKafkaByMemberActive"
-        base_kafka_payload = {
-            'channel': 'ZJ',
-            'eventId': 'MB10731',
-            'type': '1',
-            'vipCode_userId': userid,
+def cdp_base(acc):
+    uid = acc.get('user_id') or USER_ID_DEFAULT
+    return {'channel': 'ZJ', 'brandName': 'zjst',
+            'vipCode_userId': uid,
             'vipCode_domainName': 'Haier',
-            'vipCode_ssotoken': token
-        }
-        # 每日来访
-        res_visit = requests.post(kafka_url, headers=headers_form, data=base_kafka_payload, timeout=15).json()
-        log(f"📈 成长中心-每日来访推送结果: {res_visit.get('message') or res_visit}")
-        
-        # 成长签到
-        payload_sign = base_kafka_payload.copy()
-        payload_sign['eventId'] = 'MB10732'
-        res_kf_sign = requests.post(kafka_url, headers=headers_form, data=payload_sign, timeout=15).json()
-        log(f"📈 成长中心-每日签到推送结果: {res_kf_sign.get('message') or res_kf_sign}")
-    except Exception as e:
-        growth_msg = "异常"
-        log(f"❌ 成长中心推送异常: {str(e)}")
+            'vipCode_ssotoken': acc['token']}
 
-    # =================================================================
-    # 📑 3. 最新修复：浏览居家服务板块任务 (更换最新 taskId: 90)
-    # =================================================================
-    furniture_msg = "已提交"
+
+def do_visit_task_center(acc):
+    """每日来访任务中心：cdpPlatform 推送 eventId=MB10731"""
     try:
-        task_url = "https://hzy.haier.com/vipCode/cdpPlatform/finishGrowthTask"
-        base_task_payload = {
-            'channel': 'ZJ',
-            'brandName': 'zjst',
-            'vipCode_userId': userid,
-            'vipCode_domainName': 'Haier',
-            'vipCode_ssotoken': token
-        }
-        enter_90 = base_task_payload.copy()
-        enter_90.update({'taskId': '90', 'type': '1'})
-        requests.post(task_url, headers=headers_form, data=enter_90, timeout=15)
-        log("🛋️ 居家服务任务: 已成功进入场景，开始静默浏览 18 秒...")
+        p = cdp_base(acc)
+        p.update({'eventId': 'MB10731', 'type': '1'})
+        r = requests.post(CDP_KAFKA, headers=cdp_headers(), data=p, timeout=20)
+        return bool(r.json().get('isSuccess'))
+    except Exception:
+        return False
 
-        time.sleep(18)
 
-        leave_90 = base_task_payload.copy()
-        leave_90.update({'taskId': '90', 'type': '2'})
-        res_l90 = requests.post(task_url, headers=headers_form, data=leave_90, timeout=15)
-        
-        # 增加安全解析防爆盾，防止接口返回空内容报错
-        try:
-            res_json = res_l90.json()
-            log(f"🛋️ 居家服务任务: 浏览结束离开，场景90回复={res_json.get('isSuccess')}")
-        except Exception:
-            log(f"🛋️ 居家服务任务: 浏览结束离开，场景90回执为空或非JSON格式，已安全放行")
-            
-    except Exception as e:
-        furniture_msg = "异常"
-        log(f"❌ 居家服务任务异常: {str(e)}")
-
-    # =================================================================
-    # 📑 4. 付费中心成长等级接口
-    # =================================================================
-    level_msg = "未知"
+def do_growth_sign(acc):
+    """成长中心每日签到：eventId=MB10732"""
     try:
-        level_url = "https://hzy.haier.com/vipCode/taskCenter_fufei/getGradeByGrowthValue"
-        form_payload = {
-            'brandName': 'zjst',
-            'vipCode_userId': userid,
-            'vipCode_domainName': 'Haier',
-            'vipCode_ssotoken': token
-        }
-        res_level = requests.post(level_url, headers=headers_form, data=form_payload, timeout=15).json()
-        log(f"👑 成长等级接口返回原始数据: {res_level}")
-        if res_level.get("isSuccess"):
-            if res_level.get("result"):
-                level_msg = str(res_level.get("result"))
-            elif res_level.get("data"):
-                data_obj = res_level.get("data", {})
-                if isinstance(data_obj, str):
-                    try:
-                        data_obj = json.loads(data_obj)
-                    except Exception:
-                        pass
-                if isinstance(data_obj, dict):
-                    level_msg = data_obj.get("gradeName") or f"V{data_obj.get('grade', '0')}"
-        log(f"👑 最终解析成长等级: {level_msg}")
-    except Exception as e:
-        level_msg = "获取失败"
-        log(f"❌ 获取成长等级异常: {str(e)}")
+        p = cdp_base(acc)
+        p.update({'eventId': 'MB10732', 'type': '1'})
+        r = requests.post(CDP_KAFKA, headers=cdp_headers(), data=p, timeout=20)
+        return bool(r.json().get('isSuccess'))
+    except Exception:
+        return False
 
-    # =================================================================
-    # 📑 5. 原始余额查询逻辑
-    # =================================================================
-    balance = "未知"
+
+def get_grade(acc):
+    """查成长等级"""
     try:
-        bal_url = "https://hzy.haier.com/vipCode/integralCenter/getHaiBeiCount"
-        payload = {
-            'userId': userid,
-            'vipCode_userId': userid,
-            'vipCode_domainName': 'Haier',
-            'vipCode_ssotoken': token
-        }
-        res_bal = requests.post(bal_url, headers=headers_form, data=payload, timeout=15).json()
-        if res_bal.get("isSuccess"):
-            balance = f"{res_bal.get('data', '0')} 贝"
-            log(f"💰 余额查询成功: {balance}")
+        p = {'brandName': 'zjst',
+             'vipCode_userId': acc.get('user_id') or USER_ID_DEFAULT,
+             'vipCode_domainName': 'Haier',
+             'vipCode_ssotoken': acc['token']}
+        r = requests.post(GRADE_URL, headers=cdp_headers(), data=p, timeout=20)
+        j = r.json()
+        if j.get('isSuccess'):
+            return j.get('result'), j.get('growthValue')
+    except Exception:
+        pass
+    return None, None
+
+
+def lc_headers(acc, path, ts=None):
+    """linkcook 接口签名头
+       sign = MD5(path + systemId + 密钥 + timestamp + timestamp)
+    """
+    ts = str(ts or int(time.time() * 1000))
+    sign = hashlib.md5((path + LC_SYS + LC_KEY + ts + ts).encode()).hexdigest()
+    uid = acc.get('user_id') or USER_ID_DEFAULT
+    fam = acc.get('family_id') or FAMILY_ID_DEFAULT
+    dev = 'USERID' + uid
+    return {
+        'Content-Type': 'application/json;charset=utf8',
+        'User-Agent': UA,
+        'Accept': '*/*',
+        'access_token': acc['token'],
+        'client_id': acc['client_id'],
+        'system_id': LC_SYS, 'systemId': LC_SYS,
+        'timestamp': ts,
+        'sequence_id': ts, 'sequenceId': ts,
+        'device_id': dev, 'deviceId': dev,
+        'login_user_id': uid, 'bind_user_id': uid,
+        'operaterUcUserId': uid, 'operaterAppUserId': uid,
+        'u_home_id': uid,
+        'family_id': fam, 'familyId': fam,
+        'type_id': 'BCD-GENERAL-FRIDGE', 'typeId': 'BCD-GENERAL-FRIDGE',
+        'model': 'BCD-GENERAL-FRIDGE',
+        'storage_source': 'MOBILE',
+        'sign': sign,
+    }
+
+
+def do_ai_food_task(acc):
+    """逛一逛 AI 饮食智能体"""
+    path = '/storage/ai/agent/growth/task/record'
+    uid = acc.get('user_id') or USER_ID_DEFAULT
+    body = {'brandName': 'zjst', 'userId': uid, 'taskTypeCode': 'TASK7734'}
+    try:
+        r = requests.post(LC_BASE + path, headers=lc_headers(acc, path),
+                          data=json.dumps(body).encode(), timeout=20)
+        j = r.json()
+        d = j.get('data') or {}
+        if d.get('success') is True:
+            return True, '成功'
+        msg = d.get('message') or j.get('msg') or ''
+        if '次数限制' in str(msg):
+            return True, '今日已完成'
+        return False, msg[:40]
     except Exception as e:
-        balance = "获取失败"
-        log(f"❌ 余额查询异常: {str(e)}")
+        return False, str(e)[:60]
 
-    log(f"🔹 【{remark}】同步完成")
-    log(f"================== 👤 账号 [{remark}] 执行完毕 ==================\n")
 
-    res = f"👤 **用户账号**：{remark}\n"
-    res += f"👑 **成长等级**：{level_msg}\n"
-    res += f"🎁 **海贝签到**：{sign_msg}\n"
-    res += f"📈 **成长中心**：{growth_msg}\n"
-    res += f"🛋️ **家具任务**：{furniture_msg}\n"
-    res += f"💰 **当前余额**：**{balance}**\n\n"
-    return res
+def do_svc_browse(acc):
+    """浏览居家服务板块：先访问页面，再提交任务码 TASK1076"""
+    try:
+        requests.get(SVC_PAGE, headers={'User-Agent': UA}, timeout=15)
+    except Exception:
+        pass
+    time.sleep(0.5)
+    try:
+        r = requests.post(SVC_TASK_URL, headers=svc_headers(acc),
+                          data=json.dumps({'taskTypeCode': 'TASK1076'}).encode(), timeout=20)
+        j = r.json()
+        st = str(j.get('status'))
+        msg = j.get('data') or j.get('msg') or ''
+        if st == '200':
+            return True, msg
+        if '次数限制' in str(msg):
+            return True, '今日已完成'
+        return False, msg
+    except Exception as e:
+        return False, str(e)[:60]
 
-if __name__ == "__main__":
-    env_str = os.getenv("hr_gpt")
-    
-    if not env_str:
-        log("❌ 未检测到环境变量: hr_gpt")
+
+# ==================== 单账号 ====================
+def run_account(acc):
+    out = {'name': acc['name'], 'ok': False, 'already': False,
+           'days': 0, 'gain': 0, 'beicount': None, 'error': None, 'tasks': 0, 'grade': None, 'growth': None}
+
+    log('👤 账号：%s' % acc['name'])
+    log('   Token：%s ｜ clientId：%s' % (mask(acc['token']), mask(acc['client_id'])))
+    log('')
+
+    # 1. 查状态
+    log('🔐 [1/3] 查询签到状态')
+    st = get_sign_status(acc)
+    if st is None:
+        # 状态查不到也可能能签，继续
+        log('   ⚠️ 状态未知，仍尝试签到')
+        st = {}
     else:
-        accounts = [a.strip() for a in env_str.split('&') if a.strip()]
-        log(f"🚀 海尔智家启动 | 账号总数: {len(accounts)}")
-        report = ""
-        for acc in accounts:
-            report += run_task(acc)
-            time.sleep(2)
-        
-        if report:
-            send_notify("海尔智家签到🙋‍♀️", f"{report.strip()}\n\n⏰ {time.strftime('%Y-%m-%d %H:%M')}")
+        out['days'] = st.get('totalSignDay') or 0
+        if st.get('signStatus') is True:
+            out['ok'] = True
+            out['already'] = True
+            log('   ℹ️ 今日已签到（累计 %s 天）' % out['days'])
+            log('')
+            # 不 return，继续做任务
+            return run_tasks(acc, out)
+        log('   ✅ 未签到，准备执行')
+    log('')
+
+    # 2. 签到
+    log('📅 [2/3] 执行签到')
+    j = do_sign(acc)
+    code = str(j.get('retCode'))
+    info = j.get('retInfo') or ''
+    data = j.get('data') or {}
+
+    if code == '00000':
+        out['ok'] = True
+        out['days'] = data.get('totalSignDay') or 0
+        out['gain'] = data.get('haibeiCount') or 0
+        log('   ✅ 签到成功 第 %s 天，+%s 海贝' % (data.get('signDay'), out['gain']))
+    elif '已签' in info or '重复' in info:
+        out['ok'] = True
+        out['already'] = True
+        log('   ℹ️ %s' % info)
+    else:
+        out['error'] = info or ('retCode=%s' % code)
+        log('   ❌ 签到失败：%s' % out['error'])
+        return out
+    log('')
+
+    return run_tasks(acc, out)
+
+
+def run_tasks(acc, out):
+    # 3. 浏览任务
+    log('📋 [3/4] 浏览任务')
+    tasks_ok = 0
+    # 来访任务中心
+    if do_visit_task_center(acc):
+        tasks_ok += 1
+        log('   ✅ 每日来访任务中心')
+    else:
+        log('   ⚠️ 每日来访任务中心 失败')
+    time.sleep(1.2)
+
+    # 成长中心签到（仓库版挖到的 MB10732）
+    if do_growth_sign(acc):
+        tasks_ok += 1
+        log('   ✅ 成长中心每日签到')
+    else:
+        log('   ⚠️ 成长中心每日签到 失败')
+    time.sleep(1.2)
+    # 居家服务板块
+    okb, msgb = do_svc_browse(acc)
+    if okb:
+        tasks_ok += 1
+        log('   ✅ 浏览居家服务板块 %s' % ('（已完成）' if msgb == '今日已完成' else ''))
+    else:
+        log('   ⚠️ 浏览居家服务板块：%s' % msgb)
+    time.sleep(1.0)
+    # AI 饮食智能体
+    oka, msga = do_ai_food_task(acc)
+    if oka:
+        tasks_ok += 1
+        log('   ✅ 逛一逛AI饮食智能体 %s' % ('（已完成）' if msga == '今日已完成' else ''))
+    else:
+        log('   ⚠️ 逛一逛AI饮食智能体：%s' % msga)
+
+    out['tasks'] = tasks_ok
+    log('')
+
+    # 4. 等级 + 余额
+    log('💰 [4/5] 查询成长等级')
+    grade, gv = get_grade(acc)
+    out['grade'] = grade
+    out['growth'] = gv
+    log('   👑 %s ｜ 成长值 %s' % (grade or '-', gv or '-'))
+    log('')
+
+    log('💰 [5/5] 查询海贝')
+    time.sleep(1.0)
+    out['beicount'] = get_beicount(acc)
+    log('   当前海贝：%s' % (out['beicount'],))
+    return out
+
+
+# ==================== 推送 ====================
+def notify(title, content, timeout=15):
+    key = os.environ.get('QYWX_KEY') or ''
+    if not key:
+        log('⚠️ 未配置 QYWX_KEY，跳过推送')
+        return False
+    body = {'msgtype': 'text',
+            'text': {'content': '🔔 %s\n%s\n%s\n\n统计时间：%s' % (
+                title, '-' * 20, content, time.strftime('%m-%d %H:%M:%S'))}}
+    try:
+        r = requests.post('https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=%s' % key,
+                          data=json.dumps(body, ensure_ascii=False).encode('utf-8'),
+                          headers={'Content-Type': 'application/json'}, timeout=timeout)
+        j = r.json()
+        if j.get('errcode') == 0:
+            log('🚀 推送成功')
+            return True
+        log('❌ 推送失败：%s' % j.get('errmsg'))
+    except Exception as e:
+        log('💥 推送异常：%s' % e)
+    return False
+
+
+def build_report(results):
+    if not results:
+        return ''
+    lines = ['【海尔智家 · 每日签到】']
+    for r in results:
+        if r.get('error'):
+            lines.append('❌ %s：%s' % (r['name'], r['error']))
+            continue
+        lines.append('%s  ✅ %s' % (r['name'], '今日已签' if r.get('already') else '签到成功'))
+        if r.get('gain'):
+            lines.append('   🌊 +%d 海贝（连续第 %s 天）' % (r['gain'], r.get('days') or '-'))
+        if r.get('days'):
+            lines.append('   📅 累计签到 %s 天' % r['days'])
+        if r.get('grade'):
+            lines.append('   👑 %s（成长值 %s）' % (r['grade'], r.get('growth') or '-'))
+        if r.get('tasks'):
+            lines.append('   📋 完成任务：%d 个' % r['tasks'])
+        if r.get('beicount') is not None:
+            lines.append('   💰 海贝余额：%s' % r['beicount'])
+    return '\n'.join(lines)
+
+
+# ==================== 主流程 ====================
+def main():
+    global _ACC
+    entries = parse_entries()
+    if not entries:
+        log('未设置或格式错误：%s = 备注#accessToken#userId' % ENV_NAME)
+        return
+
+    log('共 %d 个账号' % len(entries))
+    results = []
+    for i, e in enumerate(entries):
+        acc = dict(e)
+        _ACC = acc
+        log('=' * 50)
+        log('📱 账号 %d/%d' % (i + 1, len(entries)))
+        log('=' * 50)
+        try:
+            results.append(run_account(acc))
+        except Exception as ex:
+            log('❌ 执行异常: %s' % ex)
+            results.append({'name': acc['name'], 'error': str(ex)[:80]})
+        if i < len(entries) - 1:
+            time.sleep(3)
+
+    text = build_report(results)
+    print('\n' + '=' * 50)
+    print(text)
+    print('=' * 50)
+    notify(NOTIFY_TITLE, text)
+
+
+if __name__ == '__main__':
+    main()
