@@ -1,15 +1,18 @@
 #!/usr/bin/env node
 /**
- * 懂车帝 · 每日任务
+ * 懂车帝 · 签到＋每日任务
  *
  * 环境变量：dcd_gpt
- * 老格式（一直可用）：备注#sessionid=xxx;sid_tt=xxx;uid_tt=xxx;install_id=xxx;user_id=xxx;device_id=xxx;iid=xxx;x-tt-token=xxx
- * 新格式（HAR 直出）：备注#Cookie=<完整cookie>;x-tt-token=..;user_id=..;x-argus-long=..
- * 简版（| 分隔）：备注#sessionid=xxx|sid_tt=xxx|install_id=xxx|x-tt-token=xxx
- * 多账号：& 分隔
- *
+ * 老格式（短链）：备注#sessionid=xxx;sid_tt=xxx;uid_tt=xxx;install_id=xxx;user_id=xxx;device_id=xxx;iid=xxx;x-tt-token=xxx
+ * 新格式（完整cookie）：备注#Cookie=<完整cookie>;x-tt-token=..;user_id=..;x-argus-long=..
+ * 短链是没抓到包砸壳AI分析自己拼接的cookie
+ * cookie抓包api5-normal-sinfonlineb.dcarapi.com 下的cookie
+ * 
  * 功能：每日签到 + 浏览任务
  *
+ * 定时
+ * cron 16 6 * * * 每天一次
+ * 
  * 说明：
  *   - x-argus / x-ladon / x-gorgon 默认用固定短签名，x-khronos 用当前时间戳
  *   - 变量里带 x-*-long 时，原样透传长签名并走 c 域名
