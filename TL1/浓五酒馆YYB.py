@@ -1,19 +1,27 @@
 # -*- coding: utf-8 -*-
 """
-浓五酒馆 · 签到领积分 + 浓友购抽奖（YYB 取码版）
+浓五酒馆 · 签到领积分 + 浓友购抽奖 ＋ 每日登录抽奖（YYB 取码版）
 
-两套系统、两个 appid、各取一次 code：
+两套系统、两个 appid、各取一次 code
+
   ① 浓五酒馆   wxed3cf95a14b58a26   https://stdcrm.dtmiller.com
      签到 → +5 积分，累计/连续天数
+     
   ② 浓友购     wx99fa98e883130aa3   https://www.wlnxjc.com:8088
      积分 ≥84 才抽奖，最多 3 次，抽完自动领奖
+     
+  ③ 新增转盘抽奖（每天登录赠送一次机会）
 
-变量：
   yyb_gpt = YYB地址#ref，多账号用 & 或换行
             http://12.17.0.25:8000#1
   YYB_PROTOCOL_TOKEN   YYB 开了协议鉴权时填（可选）
 
-推送：走 notify.py（青龙系统配置的企业微信机器人）
+变量：
+   cron 6 8 * * * 每天一次自行修改
+
+推送：
+   notify.py（青龙系统配置的企业微信机器人）
+   
 """
 
 import json
@@ -33,6 +41,12 @@ PROMOTION_ID = 'PI6a954b807db355000ad6cc8e'      # 兜底签到活动 id
 NYG_BASE_API = 'https://www.wlnxjc.com:8088'
 APP_ID_NYG = 'wx99fa98e883130aa3'
 NYG_ACTIVITY_ID = ''
+
+# ---- 浓友购 · 转盘抽奖（登录送 1 次，2026-12 抓包实证）----
+TURNTABLE_ACTIVITY_ID = '2122942239037665282'
+TURNTABLE_SOURCE_TYPE = 2
+TURNTABLE_MAX = 5                       # 单次最多抽几轮（防死循环）
+TURNTABLE_ENABLED = os.environ.get('NYG_TURNTABLE', '1') != '0'
 
 YYB_TOKEN = (os.environ.get('YYB_PROTOCOL_TOKEN') or '').strip()
 
@@ -456,6 +470,91 @@ def nyg_draw(token, activity_id, idx):
         return None
 
 
+def nyg_turntable(token, idx):
+    """浓友购 · 转盘抽奖（登录自动送 1 次机会）
+
+    接口（2026-12-03 抓包实证）：
+      GET  /app-api/promotion/turntable-lottery/detail
+           ?activityId=..&activitySourceType=2   → availableChanceCount / chances[]
+      POST /app-api/promotion/turntable-lottery/draw
+           {"activityId":"..","chanceId":".."}
+    """
+    out = {'success': True, 'drawn': 0, 'prizes': [], 'chance': 0, 'message': ''}
+    try:
+        r = requests.get('%s/app-api/promotion/turntable-lottery/detail' % NYG_BASE_API,
+                         headers=nyg_headers(token),
+                         params={'activityId': TURNTABLE_ACTIVITY_ID,
+                                 'activitySourceType': TURNTABLE_SOURCE_TYPE},
+                         timeout=30)
+        d = r.json()
+        if d.get('code') != 0:
+            out['message'] = '查转盘失败: %s' % (d.get('msg') or d.get('code'))
+            log('账号[%d] %s' % (idx, out['message']))
+            return out
+
+        data = d.get('data') or {}
+        chance_cnt = data.get('availableChanceCount') or 0
+        tname = ((data.get('turntable') or {}).get('name')) or '转盘'
+        out['chance'] = chance_cnt
+        log('账号[%d] 转盘[%s] 可用次数: %s' % (idx, tname, chance_cnt))
+
+        ids = _turntable_chance_ids(data)
+        if not ids:
+            out['message'] = '无抽奖机会'
+            return out
+
+        for i, cid in enumerate(ids[:TURNTABLE_MAX]):
+            wait(random.uniform(1.0, 2.5))
+            try:
+                rr = requests.post('%s/app-api/promotion/turntable-lottery/draw' % NYG_BASE_API,
+                                   headers=nyg_headers(token),
+                                   json={'activityId': TURNTABLE_ACTIVITY_ID,
+                                         'chanceId': str(cid)},
+                                   timeout=30)
+                dd = rr.json()
+            except Exception as e:
+                log('账号[%d] 转盘抽奖异常: %s' % (idx, e))
+                break
+            if dd.get('code') != 0:
+                msg = dd.get('msg') or dd.get('message') or dd.get('code')
+                log('账号[%d] 转盘第%d次失败: %s' % (idx, i + 1, msg))
+                break
+            pdata = dd.get('data') or {}
+            pn = pdata.get('prizeName') or '未知奖品'
+            out['prizes'].append(pn)
+            out['drawn'] += 1
+            log('账号[%d] 🎁 转盘第%d次抽中: %s' % (idx, i + 1, pn))
+
+        out['message'] = ('抽中 %d 次' % out['drawn']) if out['drawn'] else '未抽到'
+        return out
+    except Exception as e:
+        out['success'] = False
+        out['message'] = '转盘异常: %s' % str(e)[:80]
+        log('账号[%d] %s' % (idx, out['message']))
+        return out
+
+
+def _turntable_chance_ids(data):
+    """从 detail 返回里挖 chanceId（兼容多种结构）"""
+    ids = []
+    chances = data.get('chances')
+    if isinstance(chances, list):
+        for c in chances:
+            if isinstance(c, dict):
+                for k in ('chanceId', 'chance_id', 'id'):
+                    v = c.get(k)
+                    if v and str(v) not in ids:
+                        ids.append(str(v))
+                        break
+            elif c and str(c) not in ids:
+                ids.append(str(c))
+    for k in ('chanceId', 'availableChanceId'):
+        v = data.get(k)
+        if v and str(v) not in ids:
+            ids.append(str(v))
+    return ids
+
+
 def nyg_receive(token, record_id, idx):
     try:
         r = requests.post('%s/app-api/promotion/activity/receive' % NYG_BASE_API,
@@ -519,7 +618,8 @@ def run_account(entry, idx):
     out = {'remark': '账号%d' % idx, 'success': False, 'signStatus': '未知',
            'signDays': '未知', 'nextContinuousDay': '未知', 'nickName': '未知',
            'mobile': '未绑定', 'points': 0, 'levelCode': '普通会员',
-           'lotteryResults': [], 'lotteryMessage': '', 'error': None}
+           'lotteryResults': [], 'lotteryMessage': '',
+           'turntablePrizes': [], 'turntableMessage': '', 'error': None}
 
     try:
         # ---- 酒馆 token ----
@@ -577,6 +677,33 @@ def run_account(entry, idx):
         if not lot.get('success'):
             out['error'] = out['error'] or lot.get('message')
 
+        # ---- 转盘抽奖（转盘是独立活动，登录送 1 次，与积分抽奖互不影响）----
+        if TURNTABLE_ENABLED:
+            try:
+                tt_tok = globals().get('_NYG_TOKEN_CACHE', {}).get(entry['ref'])
+                if not tt_tok:
+                    try:
+                        code2 = yyb_get_code(entry, APP_ID_NYG)
+                        log('账号[%d] 转盘取码成功: %s...' % (idx, code2[:12]))
+                        tt_tok = nyg_login(code2, idx)
+                    except Exception as e:
+                        tt_tok = None
+                        log('账号[%d] 转盘登录失败: %s' % (idx, str(e)[:60]))
+                if tt_tok:
+                    tt = nyg_turntable(tt_tok, idx)
+                    out['turntablePrizes'] = tt.get('prizes') or []
+                    out['turntableMessage'] = tt.get('message') or ''
+                else:
+                    out['turntablePrizes'] = []
+                    out['turntableMessage'] = '转盘登录失败'
+            except Exception as e:
+                out['turntablePrizes'] = []
+                out['turntableMessage'] = '转盘异常: %s' % str(e)[:60]
+                log('账号[%d] %s' % (idx, out['turntableMessage']))
+        else:
+            out['turntablePrizes'] = []
+            out['turntableMessage'] = '已关闭'
+
         out['success'] = signed_ok
         return out
 
@@ -607,9 +734,16 @@ def build_notify(results):
 
         if r['lotteryResults']:
             names = [x.get('prizeName') or x.get('awardName') for x in r['lotteryResults']]
-            lines.append('🎁 抽奖：%s' % ' / '.join([n for n in names if n]))
+            lines.append('🎁 积分抽奖：%s' % ' / '.join([n for n in names if n]))
         elif r['lotteryMessage']:
-            lines.append('🎁 抽奖：%s' % r['lotteryMessage'])
+            lines.append('🎁 积分抽奖：%s' % r['lotteryMessage'])
+
+        # 转盘抽奖（独立活动）
+        tp = r.get('turntablePrizes') or []
+        if tp:
+            lines.append('🎡 转盘抽奖：%s' % ' / '.join(tp))
+        elif r.get('turntableMessage'):
+            lines.append('🎡 转盘抽奖：%s' % r['turntableMessage'])
 
         lines.append('💰 积分 %s' % r['points'])
         if r['error']:
