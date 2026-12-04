@@ -15,7 +15,8 @@
     第 4 段填 refreshToken 后，脚本每次运行都会自动换新 token：
       POST https://zj.haier.net/api-gw/oauthserver/account/v1/refreshToken
     刷新得到的新 refreshToken 会自动回写青龙变量 hr_gpt。
-
+    抓不到refreshToken就抓登录即可
+    
     回写需要青龙 OpenAPI 凭据（系统设置 → 应用设置 → 新建应用）：
       QL_URL            http://127.0.0.1:5700
       QL_CLIENT_ID
