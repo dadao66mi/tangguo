@@ -11,6 +11,17 @@
        也兼容：备注#accessToken（userId 用内置默认值 1183850850）
        多账号：& 或换行分隔
 
+【自动续期】
+    第 4 段填 refreshToken 后，脚本每次运行都会自动换新 token：
+      POST https://zj.haier.net/api-gw/oauthserver/account/v1/refreshToken
+    刷新得到的新 refreshToken 会自动回写青龙变量 hr_gpt。
+
+    回写需要青龙 OpenAPI 凭据（系统设置 → 应用设置 → 新建应用）：
+      QL_URL            http://127.0.0.1:5700
+      QL_CLIENT_ID
+      QL_CLIENT_SECRET
+    不配则只在日志里打印，不影响签到。
+
 【说明】
     签到奖励：7 天一个周期，共 25 海贝
       第1天1 / 第2天3 / 第3天1 / 第4天2 / 第5天5 / 第6天3 / 第7天10
@@ -26,17 +37,21 @@ import sys
 import time
 import json
 import hashlib
+import random
 
 import requests
 
 ENV_NAME = 'hr_gpt'
 APP_ID = 'MB-UZHSH-0001'
 DEFAULT_CLIENT_ID = 'ADB9BD55-6F77-4128-91F8-F571A81E5153'
-APP_KEY = 'f50c76fbc8271d361e1f6b5973f54585'
+APP_KEY = '5dfca8714eb26e3a776e58a8273c8752'
 
 SIGN_URL = 'https://zj.haier.net/api-gw/zjBaseServer/daily/sign'
 STATUS_URL = 'https://zj.haier.net/api-gw/zjBaseServer/daily/getSignStatus'
 BEI_URL = 'https://hzy.haier.com/vipCode/integralCenter/getHaiBeiCount'
+
+# ---- OAuth 刷新 token（自动续期，接口来自 banto6/haier 逆向）----
+REFRESH_URL = 'https://zj.haier.net/api-gw/oauthserver/account/v1/refreshToken'
 
 # 浏览任务
 SVC_BASE = 'https://service.haiersmarthomes.com'
@@ -82,7 +97,12 @@ def parse_entries():
         if not line:
             continue
         parts = [p.strip() for p in line.split('#')]
-        if len(parts) >= 3:
+        rt = ''
+        if len(parts) >= 4:
+            # 备注#accessToken#clientId#refreshToken
+            name, tok, cid, rt = parts[0], parts[1], parts[2], parts[3]
+        elif len(parts) == 3:
+            # 老格式：备注#accessToken#userId（userId 是纯数字）
             name, tok, cid = parts[0], parts[1], parts[2]
         elif len(parts) == 2:
             name, tok, cid = parts[0], parts[1], DEFAULT_CLIENT_ID
@@ -90,9 +110,144 @@ def parse_entries():
             name, tok, cid = '账号%d' % (len(out) + 1), parts[0], DEFAULT_CLIENT_ID
         if not tok:
             continue
+        # 第三段若是纯数字，当 userId 处理，clientId 用默认值
+        if cid.isdigit():
+            cid = DEFAULT_CLIENT_ID
         out.append({'name': name or '账号%d' % (len(out) + 1),
-                    'token': tok, 'client_id': cid})
+                    'token': tok, 'client_id': cid, 'refresh_token': rt})
     return out
+
+
+# ==================== 青龙 OpenAPI（变量回写）====================
+class Qinglong:
+    """把续期换到的新 refreshToken 写回青龙变量，实现「变量侧永续」
+
+    需要青龙环境变量：
+        QL_URL            默认 http://127.0.0.1:5700
+        QL_CLIENT_ID      青龙 系统设置 → 应用设置 里新建
+        QL_CLIENT_SECRET
+    不配则只打印，不回写（功能照常）。
+    """
+
+    def __init__(self):
+        self.base = (os.environ.get('QL_URL') or 'http://127.0.0.1:5700').rstrip('/')
+        self.cid = (os.environ.get('QL_CLIENT_ID') or '').strip()
+        self.csec = (os.environ.get('QL_CLIENT_SECRET') or '').strip()
+        self.name = (os.environ.get('HR_QL_CK_NAME') or ENV_NAME).strip()
+        flag = (os.environ.get('HR_WRITE_QL') or '').strip().lower()
+        self.enabled = bool(self.cid and self.csec) and flag not in ('0', 'false', 'no', 'off')
+        self._token = None
+        self._cache = None
+
+    def _tok(self):
+        if self._token:
+            return self._token
+        r = requests.get('%s/open/auth/token' % self.base,
+                         params={'client_id': self.cid, 'client_secret': self.csec},
+                         timeout=15)
+        j = r.json()
+        if j.get('code') != 200:
+            raise RuntimeError('青龙取 token 失败: %s' % j)
+        self._token = j['data']['token']
+        return self._token
+
+    def _h(self):
+        return {'Authorization': 'Bearer %s' % self._tok(),
+                'Content-Type': 'application/json'}
+
+    def list_envs(self):
+        if self._cache is not None:
+            return self._cache
+        r = requests.get('%s/open/envs' % self.base,
+                         params={'searchValue': self.name}, headers=self._h(), timeout=15)
+        self._cache = [e for e in (r.json().get('data') or []) if e.get('name') == self.name]
+        return self._cache
+
+    def set_env(self, value):
+        envs = self.list_envs()
+        if not envs:
+            requests.post('%s/open/envs' % self.base,
+                          json=[{'name': self.name, 'value': value, 'remarks': '海尔自动续期'}],
+                          headers=self._h(), timeout=15)
+            self._cache = None
+            return '已新建变量 %s' % self.name
+        e = envs[0]
+        requests.put('%s/open/envs' % self.base,
+                     json={'id': e['id'], 'name': self.name, 'value': value,
+                           'remarks': e.get('remarks') or '海尔自动续期'},
+                     headers=self._h(), timeout=15)
+        self._cache = None
+        return '已更新变量 %s' % self.name
+
+
+_QL = Qinglong()
+
+
+def save_back_to_ql(accounts):
+    """把所有账号当前的 refreshToken 写回 hr_gpt（格式：备注#token#clientId#refresh）"""
+    if not _QL.enabled:
+        return
+    lines = []
+    for a in accounts:
+        rt = a.get('refresh_token')
+        if rt:
+            lines.append('%s#%s#%s#%s' % (a['name'], a['token'], a['client_id'], rt))
+        else:
+            lines.append('%s#%s#%s' % (a['name'], a['token'], a['client_id']))
+    value = '&'.join(lines)
+    try:
+        msg = _QL.set_env(value)
+        log('🔐 %s（新 refreshToken 已保存）' % msg)
+    except Exception as e:
+        log('⚠️ 回写青龙失败：%s' % str(e)[:80])
+
+
+# ==================== OAuth 刷新（自动续期）====================
+def _sign(app_id, app_key, timestamp, body, url):
+    """海尔网关签名：SHA256(path + body去空白 + appId + appKey + timestamp)"""
+    from urllib.parse import urlparse
+    path = urlparse(url).path
+    b = str(body).replace('\t', '').replace('\r', '').replace('\n', '').replace(' ', '')
+    return hashlib.sha256((path + b + str(app_id) + str(app_key) + str(timestamp)).encode()).hexdigest()
+
+
+def refresh_token(acc):
+    """用 refreshToken 换新 token，返回 (new_token, new_refresh) 或 None"""
+    rt = acc.get('refresh_token')
+    if not rt:
+        return None
+    body = json.dumps({'refreshToken': rt}, ensure_ascii=False, separators=(',', ':'))
+    ts = str(int(time.time() * 1000))
+    seq = time.strftime('%Y%m%d%H%M%S') + str(random.randint(100000, 999999))
+    h = {
+        'accessToken': acc['token'],
+        'appId': APP_ID,
+        'appKey': APP_KEY,
+        'clientId': acc['client_id'],
+        'sequenceId': seq,
+        'sign': _sign(APP_ID, APP_KEY, ts, body, REFRESH_URL),
+        'timestamp': ts,
+        'timezone': '+8',
+        'language': 'zh-CN',
+        'Content-Type': 'application/json;charset=utf-8',
+        'User-Agent': UA,
+    }
+    try:
+        r = requests.post(REFRESH_URL, headers=h, data=body.encode('utf-8'), timeout=20)
+        j = r.json()
+        if str(j.get('retCode')) != '00000':
+            log('   ⚠️ 刷新失败：%s' % (j.get('retInfo') or j.get('retCode')))
+            return None
+        info = ((j.get('data') or {}).get('tokenInfo')) or {}
+        at = info.get('accountToken')
+        if not at:
+            log('   ⚠️ 刷新响应缺 accountToken')
+            return None
+        log('   🔄 token 已刷新（expiresIn=%s）' % info.get('expiresIn'))
+        return at, (info.get('refreshToken') or rt)
+    except Exception as e:
+        log('   ⚠️ 刷新异常：%s' % str(e)[:80])
+        return None
 
 
 # ==================== HTTP ====================
@@ -300,11 +455,28 @@ def run_account(acc):
 
     log('👤 账号：%s' % acc['name'])
     log('   Token：%s ｜ clientId：%s' % (mask(acc['token']), mask(acc['client_id'])))
+
+    # 0. 自动续期（有 refreshToken 时）
+    if acc.get('refresh_token'):
+        log('🔁 [0/3] 刷新 token')
+        got = refresh_token(acc)
+        if got:
+            acc['token'], acc['refresh_token'] = got
+            log('   新 Token：%s' % mask(acc['token']))
+            _ACC['token'] = acc['token']
+            _ACC['refresh_token'] = acc['refresh_token']
     log('')
 
     # 1. 查状态
     log('🔐 [1/3] 查询签到状态')
     st = get_sign_status(acc)
+    if st is None and acc.get('refresh_token'):
+        # token 可能失效：再刷一次重试
+        log('   🔄 查询失败，刷新 token 后重试')
+        got = refresh_token(acc)
+        if got:
+            acc['token'], acc['refresh_token'] = got
+            st = get_sign_status(acc)
     if st is None:
         # 状态查不到也可能能签，继续
         log('   ⚠️ 状态未知，仍尝试签到')
@@ -454,8 +626,10 @@ def main():
 
     log('共 %d 个账号' % len(entries))
     results = []
+    accs = []
     for i, e in enumerate(entries):
         acc = dict(e)
+        accs.append(acc)
         _ACC = acc
         log('=' * 50)
         log('📱 账号 %d/%d' % (i + 1, len(entries)))
@@ -467,6 +641,9 @@ def main():
             results.append({'name': acc['name'], 'error': str(ex)[:80]})
         if i < len(entries) - 1:
             time.sleep(3)
+
+    # 把刷新得到的新 refreshToken 写回青龙变量，实现永续
+    save_back_to_ql(accs)
 
     text = build_report(results)
     print('\n' + '=' * 50)
