@@ -11,17 +11,38 @@
        也兼容：备注#accessToken（userId 用内置默认值 1183850850）
        多账号：& 或换行分隔
 
-【自动续期】
-    第 4 段填 refreshToken 后，脚本每次运行都会自动换新 token：
-      POST https://zj.haier.net/api-gw/oauthserver/account/v1/refreshToken
-    刷新得到的新 refreshToken 会自动回写青龙变量 hr_gpt。
-    抓不到refreshToken就抓登录即可
-    
+【自动续期（按需，不是每次都刷）】
+   hr_gpt = 备注#accessToken#userId#refreshToken
+    第 4 段填 refreshToken 后启用：
+     https://zj.haier.net/api-gw/oauthserver/account/v1/refreshToken
+     抓不到refreshToken抓登录即可
+
+    刷新时机（三选一触发，其余时候完全不碰 token）：
+      ① 本地缓存 .haier_token_cache.json 里的有效期已过（默认 6 天）
+      ② 签到报「用户信息获取失败」等失效错误 → 刷新后重试一次
+      ③ 手动设 HR_FORCE_REFRESH=1
+
+    刷新后：
+      · 新 accessToken/refreshToken 写入本地缓存 .haier_token_cache.json（主）
+        —— 下次运行时从这里读，不依赖环境变量是否更新
+      · 同时把新值回写青龙变量 hr_gpt（可选，需配 OpenAPI）
+        —— 目的是让变量本身也可读、可迁移；不配也能正常跑
+
+    为什么不是每次刷新：
+      海尔 refreshToken 刷新会让 App 上的旧 token 作废（App 掉线）。
+      按需刷新 → 平均 6 天才掉一次，而非天天掉，也更不容易被风控。
+
     回写需要青龙 OpenAPI 凭据（系统设置 → 应用设置 → 新建应用）：
       QL_URL            http://127.0.0.1:5700
       QL_CLIENT_ID
       QL_CLIENT_SECRET
-    不配则只在日志里打印，不影响签到。
+    不配则只在日志里打印，不影响签到（但变量不会自动更新）。
+
+    相关开关：
+      HR_REFRESH_DAYS     提前几天刷新，默认 6
+      HR_FORCE_REFRESH=1  本次强制执行刷新
+      HR_NO_REFRESH=1     本次完全跳过刷新
+      HR_CACHE_FILE       自定义缓存文件路径
 
 【说明】
     签到奖励：7 天一个周期，共 25 海贝
@@ -201,6 +222,75 @@ def save_back_to_ql(accounts):
         log('🔐 %s（新 refreshToken 已保存）' % msg)
     except Exception as e:
         log('⚠️ 回写青龙失败：%s' % str(e)[:80])
+
+
+# ==================== 本地缓存（避免频繁刷新）====================
+import pathlib
+
+CACHE_FILE = pathlib.Path(os.environ.get('HR_CACHE_FILE')
+                          or (pathlib.Path(__file__).resolve().parent / '.haier_token_cache.json'))
+
+
+def load_cache():
+    try:
+        if CACHE_FILE.exists():
+            return json.loads(CACHE_FILE.read_text(encoding='utf-8'))
+    except Exception:
+        pass
+    return {}
+
+
+def save_cache(d):
+    try:
+        CACHE_FILE.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding='utf-8')
+    except Exception as e:
+        log('   ⚠️ 写缓存失败：%s' % str(e)[:60])
+
+
+def cache_key(acc):
+    return acc.get('client_id') or acc.get('name') or 'default'
+
+
+def needs_refresh(acc):
+    """判断是否需要刷新：
+       - 没配 refreshToken → 不需要（也没法刷）
+       - 缓存里有「最近验证有效」的日期，且距今 < HR_REFRESH_DAYS（默认 6 天）→ 不刷
+       - 否则刷新
+    """
+    if not acc.get('refresh_token'):
+        return False
+    days = int(os.environ.get('HR_REFRESH_DAYS') or '6')
+    c = load_cache()
+    rec = c.get(cache_key(acc)) or {}
+    last = rec.get('valid_until') or 0
+    now = int(time.time())
+    if last > now:
+        left = (last - now) / 86400
+        log('   ⏳ 缓存显示 token 还有 %.1f 天有效期，跳过刷新' % left)
+        return False
+    return True
+
+
+def mark_valid(acc, seconds=863999):
+    """把当前 token 存进缓存，并记录下次该刷新的时间（默认 6 天后）"""
+    days = int(os.environ.get('HR_REFRESH_DAYS') or '6')
+    c = load_cache()
+    c[cache_key(acc)] = {
+        'token': acc.get('token') or '',
+        'refresh_token': acc.get('refresh_token') or '',
+        'valid_until': int(time.time()) + min(seconds, days * 86400),
+        'updated': time.strftime('%Y-%m-%d %H:%M:%S'),
+        'client_id': acc.get('client_id'),
+    }
+    save_cache(c)
+
+
+def load_cached_token(acc):
+    """从缓存恢复 token（缓存比变量新时优先用缓存）"""
+    rec = (load_cache().get(cache_key(acc)) or {})
+    if rec.get('token') and rec.get('valid_until', 0) > int(time.time()):
+        return rec.get('token'), rec.get('refresh_token') or acc.get('refresh_token')
+    return None, None
 
 
 # ==================== OAuth 刷新（自动续期）====================
@@ -450,15 +540,24 @@ def do_svc_browse(acc):
 
 
 # ==================== 单账号 ====================
-def run_account(acc):
+def run_account(acc, _retried=False):
     out = {'name': acc['name'], 'ok': False, 'already': False,
            'days': 0, 'gain': 0, 'beicount': None, 'error': None, 'tasks': 0, 'grade': None, 'growth': None}
 
     log('👤 账号：%s' % acc['name'])
     log('   Token：%s ｜ clientId：%s' % (mask(acc['token']), mask(acc['client_id'])))
 
-    # 0. 自动续期（有 refreshToken 时）
-    if acc.get('refresh_token'):
+    # 0. 按需续期：缓存显示还有效就不刷，避免天天刷导致风控 / App 掉线
+    #    HR_NO_REFRESH=1 强制不刷；HR_REFRESH_DAYS 控制提前几天刷（默认 6）
+    force = os.environ.get('HR_NO_REFRESH') != '1' and os.environ.get('HR_FORCE_REFRESH') == '1'
+    # 先用缓存里更新的 token（如果比变量里的新）
+    ct, crt = load_cached_token(acc)
+    if ct and ct != acc.get('token'):
+        acc['token'] = ct
+        acc['refresh_token'] = crt or acc.get('refresh_token')
+        log('   📦 使用缓存中的 token（%s）' % mask(ct))
+
+    if acc.get('refresh_token') and (force or needs_refresh(acc)):
         log('🔁 [0/3] 刷新 token')
         got = refresh_token(acc)
         if got:
@@ -466,6 +565,10 @@ def run_account(acc):
             log('   新 Token：%s' % mask(acc['token']))
             _ACC['token'] = acc['token']
             _ACC['refresh_token'] = acc['refresh_token']
+            save_back_to_ql([acc])
+            mark_valid(acc)
+    elif acc.get('refresh_token'):
+        log('♻️ [0/3] 使用缓存的 token（未刷新，App 不受影响）')
     log('')
 
     # 1. 查状态
@@ -511,6 +614,28 @@ def run_account(acc):
         out['already'] = True
         log('   ℹ️ %s' % info)
     else:
+        # token 失效类错误 → 刷新后重试一次
+        need_rt = any(k in str(info) for k in
+                      ('用户信息获取失败', '登录', 'token', '过期', '未授权', '401'))
+        if need_rt and acc.get('refresh_token') and not _retried:
+            log('   🔄 签到失败（%s），刷新 token 重试' % info[:30])
+            got = refresh_token(acc)
+            if got:
+                acc['token'], acc['refresh_token'] = got
+                _ACC['token'] = acc['token']
+                _ACC['refresh_token'] = acc['refresh_token']
+                save_back_to_ql([acc])
+                mark_valid(acc)
+                j2 = do_sign(acc)
+                if str(j2.get('retCode')) == '00000':
+                    d2 = j2.get('data') or {}
+                    out['ok'] = True
+                    out['days'] = d2.get('totalSignDay') or 0
+                    out['gain'] = d2.get('haibeiCount') or 0
+                    log('   ✅ 刷新后签到成功 第 %s 天，+%s 海贝'
+                        % (d2.get('signDay'), out['gain']))
+                    return run_tasks(acc, out)
+                info = j2.get('retInfo') or info
         out['error'] = info or ('retCode=%s' % code)
         log('   ❌ 签到失败：%s' % out['error'])
         return out
