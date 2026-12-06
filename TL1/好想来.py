@@ -2,39 +2,34 @@
 # -*- coding: utf-8 -*-
 """
 ================================================================================
-vx小程序  好想来零食乐园 · 签到
+好想来好想来零食乐园 · 签到  【自动续期版 v2.1】
+解决「会话接口 24 小时失效、频繁抓包」的问题
 ================================================================================
 
+【核心改进】
+  只需存一条「入口 URL」，脚本每次运行自动换取全新会话，永久不用抓包。
+  抓包域名bx-index. meta-huanxuan.com
+  
+原理：
+    微信打开活动时用的是这条入口地址，只带 openId + unionId（永久不变）：
+      https://p9156316293705-saas.bx-index.meta-huanxuan.com/xm/activity/place/
+        9156316293705/54-96920-cveiysksxi/v1-hdzywcjt?platform=3&openId=xxx&unionid=xxx
+
 【变量】
-    hxl_gpt = 备注#Cookie＋_ref_extra（张三#ck;ref）
-              Cookie 从抓包 sign/action 请求头的 Cookie 整行复制，
-              必须包含 appKey / openId / userId / ls / unionId 这几项
-              多账号：& 或换行分隔
+     hxl_gpt
+     备注#URL
+     例：
+      糖果块儿#https://p9156316293705-saas.bx-index.meta-huanxuan.com/xm/activity/place/9156316293705/54-96920-cveiysksxi/v1-hdzywcjt?platform=3&openId=257……&unionid=oZo3O……
+  多账号用 & 或换行分隔；URL 内部的 & 会自动保护
 
-【_ref_extra】
-
-    取值：Referer 里 devVersion=DV100& 后面那一整段
-    例： devVersion=DV100&这里开始复制ckuiq=scee9ssg&qrg=st3uankbplw9
-    
-【可选】
-    XL_HOST        活动域名（后缀会变 l077/ohpk，脚本会自动探测）
-    XL_PLAN_ID     活动ID，每月轮换时改
-    XL_ENABLED     0/false/off 停用
-
-【每月轮换提醒】
-    这是月度活动，每月会新建一个新活动（新的 activityPlanId）。
-    换月后：抓包新的 sign/action 请求，从 Referer 里取 activityPlanId 填到 XL_PLAN_ID
-    脚本会自动核对：活动名前缀（如「11月」）+ 活动起止日期，
-    过期或名称不符会明确提示，不会静默失败。
+【可选环境变量】
+  XL_HOST          手动指定活动域名（一般不用，脚本自动处理）
+  XL_PLAN_ID       活动ID，每月轮换时改
+  XL_ACTIVITY_KEYWORD  活动名关键字，默认「签到」
+  XL_ENABLED       0/false/off 停用
 
 【定时】
-    cron: 0 9 * * 
-
-【签名算法】（已破解验证）
-    xmSign = MD5( 按 key 升序拼接的参数值 + 盐 )
-    - GET : 参数 = URL 查询串 + nonceStr + xmTimestamp
-    - POST: 参数 = body + nonceStr + xmTimestamp + xmToken
-    盐 = "uh3$Hg&^HK876%gbxVG7f$%p=0M~>s1x"（base64 解出）
+  0 9 * * *
 
 ================================================================================
 """
@@ -43,36 +38,33 @@ import re
 import sys
 import time
 import json
-import base64
 import random
 import string
 import hashlib
+import urllib.parse
 
 import requests
 
 ENV_NAME = 'hxl_gpt'
-# 小满实例后缀会变（l077 → ohpk → ...），运行时自动探测
+
+# ============ 活动开关 ============
+DEFAULT_PLAN_ID = os.environ.get('XL_PLAN_ID') or '64734114048'
+ACTIVITY_KEYWORD = (os.environ.get('XL_ACTIVITY_KEYWORD') or '签到').strip()
+ENABLED = (os.environ.get('XL_ENABLED') or '1').strip().lower() not in ('0', 'false', 'off', 'no')
+
+TOKEN_SALT = 'J7h8&^Bgs5#bn*7hn%!=kh308*bv2!s^'
+SIGN_SALT = 'uh3$Hg&^HK876%gbxVG7f$%p=0M~>s1x'
+
+UA = ('Mozilla/5.0 (iPhone; CPU iPhone OS 16_3 like Mac OS X) AppleWebKit/605.1.15 '
+      '(KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.76(0x18004c3a) '
+      'NetType/4G Language/zh_CN')
+
+# 域名候选（自动探测）
 HOST_CANDIDATES = [
     'https://p8913620478250ohpk-saas.bx-activity.meta-xuantan.com',
     'https://p8913620478250l077-saas.bx-activity.meta-xuantan.com',
 ]
 HOST = (os.environ.get('XL_HOST') or '').strip() or HOST_CANDIDATES[0]
-
-# ============ 活动开关（每月活动会换，需要改这里） ============
-# 每月活动轮换时，用抓包里的新 activityPlanId 覆盖下面这个即可
-DEFAULT_PLAN_ID = os.environ.get('XL_PLAN_ID') or '64734114048'
-# 活动名包含这个关键字才继续执行；抓包里 getConfig 返回的 activityTitle 形如「11月签到」
-ACTIVITY_KEYWORD = (os.environ.get('XL_ACTIVITY_KEYWORD') or '签到').strip()
-# 总开关：设为 0 / false / off 则整个脚本跳过（不签到、不推送）
-ENABLED = (os.environ.get('XL_ENABLED') or '1').strip().lower() not in ('0', 'false', 'off', 'no')
-
-TOKEN_SALT = 'J7h8&^Bgs5#bn*7hn%!=kh308*bv2!s^'   # getUserToken 专用盐
-SIGN_SALT = 'uh3$Hg&^HK876%gbxVG7f$%p=0M~>s1x'
-# Referer 尾部会话参数（从 Cookie 里的 _ref_extra 项解析，无需单独配变量）
-REF_EXTRA_KEY = '_ref_extra'
-UA = ('Mozilla/5.0 (iPhone; CPU iPhone OS 16_3 like Mac OS X) AppleWebKit/605.1.15 '
-      '(KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.76(0x18004c3a) '
-      'NetType/4G Language/zh_CN')
 
 _ACC = None
 
@@ -87,38 +79,90 @@ def mask(s):
     return s[:20] + '****' + s[-6:] if len(s) > 30 else s
 
 
-def extract_ref_extra(cookie):
-    """从 Cookie 串里取出 _ref_extra 的值（Referer 尾部参数）
-       写法：_ref_extra=slulg=xxx&ggm=yyy
-       注意值里是 & 分隔，不含 ;，因此不会与 Cookie 分隔符冲突"""
-    m = re.search(r'_ref_extra=([^;]+)', cookie)
-    return m.group(1).strip() if m else ''
+# ==================== 会话自动续期（核心新增） ====================
+def refresh_session(entry_url):
+    """访问入口 URL，跟随 302，拿到全新会话
+       返回 dict: {cookie, li, host, ok, err}
+    """
+    if not entry_url:
+        return {'ok': False, 'err': '入口URL为空'}
 
+    s = requests.Session()
+    s.headers.update({'User-Agent': UA})
+    try:
+        r = s.get(entry_url, allow_redirects=True, timeout=25)
+    except Exception as e:
+        return {'ok': False, 'err': '访问入口失败: %s' % str(e)[:80]}
+
+    final_url = r.url or ''
+    if 'saas_marketing_signin' not in final_url:
+        return {'ok': False, 'err': '入口跳转异常: %s' % final_url[:90]}
+
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(final_url).query)
+
+    # 新域名 = 最终地址的 host
+    new_host = '%s://%s' % (urllib.parse.urlparse(final_url).scheme,
+                            urllib.parse.urlparse(final_url).netloc)
+
+    # 组装 Cookie 串（保留原始值，不再二次拆分）
+    ck_parts = []
+    ck_dict = {}
+    for k in ['appKey', 'consumerId', 'loginTime', 'ls', 'openId', 'placeId', 'unionId', 'userId']:
+        v = s.cookies.get(k)
+        if v:
+            # 原始值形如 hdzy_wcjt_libxpj=66600151751476，直接保留
+            ck_parts.append('%s=%s' % (k, v))
+            ck_dict[k] = v
+    cookie = '; '.join(ck_parts)
+
+    ls_raw = s.cookies.get('ls') or ''
+    li = ls_raw.replace('-1', '').rsplit('=', 1)[-1]
+    if not li:
+        li = q.get('li', [''])[0]
+
+    if not cookie or not li:
+        return {'ok': False, 'err': '会话参数不完整（li 或 cookie 缺失）'}
+
+    return {
+        'ok': True, 'cookie': cookie, 'li': li, 'host': new_host,
+        'page_url': final_url,
+        'cookie_dict': ck_dict,
+        'plan_id': q.get('activityPlanId', [''])[0],
+    }
+
+
+# ==================== 账号解析 ====================
 def parse_entries():
+    """只支持入口 URL 格式：备注#https://...
+       多账号用 & 或换行分隔；URL 内部的 & 会被自动保护"""
     raw = (os.environ.get(ENV_NAME) or '').strip()
     if not raw:
         return []
+    # 保护 URL 里的 & 不被当账号分隔符
+    raw = re.sub(r'(https?://[^\s#&]+(?:&[^\s#&]+)*)',
+                 lambda mm: mm.group(1).replace('&', '\x01'), raw)
     out = []
-    # _ref_extra=xxx&yyy 里的 & 是参数分隔符，不能当账号分隔符
-    # 先把它临时替换成占位符，解析完再还原
-    raw = re.sub(r'_ref_extra=([^;\s]+)', lambda mm: '_ref_extra=' + mm.group(1).replace('&', '\x01'), raw)
     for line in re.split(r'[&\n]+', raw):
         line = line.strip()
         if not line:
             continue
         line = line.replace('\x01', '&')
-        parts = [p.strip() for p in line.split('#', 1)]
+        parts = [x.strip() for x in line.split('#', 1)]
         if len(parts) >= 2:
-            name, cookie = parts[0], parts[1]
+            name, body = parts[0], parts[1]
         else:
-            name, cookie = '账号%d' % (len(out) + 1), parts[0]
-        out.append({'name': name, 'cookie': cookie,
-                    'ref_extra': extract_ref_extra(cookie)})
+            name, body = '账号%d' % (len(out) + 1), parts[0]
+        if body.startswith('ENTRY='):
+            body = body[len('ENTRY='):].strip()
+        if not (body.startswith('http://') or body.startswith('https://')):
+            print('[跳过] 账号「%s」的变量不是入口 URL，已忽略' % name)
+            continue
+        out.append({'name': name, 'mode': 'entry', 'entry': body,
+                    'cookie': ''})
     return out
 
 
 def cookie_get(cookie, key):
-    """从 Cookie 串里取某个键的值（去掉 appKey= 前缀）"""
     for kv in cookie.split(';'):
         kv = kv.strip()
         if not kv or '=' not in kv:
@@ -126,7 +170,6 @@ def cookie_get(cookie, key):
         k, v = kv.split('=', 1)
         if k.strip() == key:
             v = v.strip()
-            # 形如 hdzy_wcjt_libxpj=66600151751476 → 取最后一个 =
             if '=' in v:
                 v = v.split('=', 1)[1]
             return v
@@ -135,118 +178,84 @@ def cookie_get(cookie, key):
 
 # ==================== 签名 ====================
 def gen_nonce(n=32):
-    chars = string.ascii_letters + string.digits
-    return ''.join(random.choice(chars) for _ in range(n))
+    return ''.join(random.choices(string.ascii_letters + string.digits, k=n))
 
 
 def xm_sign(params):
-    """按 key 升序拼接参数值 + 盐 → MD5（小写）
-       注意：xmTimestamp 需按数字拼接，不能用字符串"""
-    parts = []
-    for k in sorted(params):
-        v = params[k]
-        if isinstance(v, bool):
-            v = 'true' if v else 'false'
-        elif isinstance(v, (dict, list)):
-            v = json.dumps(v, separators=(',', ':'), ensure_ascii=False)
-        else:
-            v = str(v)
-        parts.append(v)
-    return hashlib.md5((''.join(parts) + SIGN_SALT).encode('utf-8')).hexdigest()
-
-
-def build_referer(acc):
-    """页面 Referer，必须带 activityPlanId / li 等参数，否则服务端判定页面已变化"""
-    c = acc['cookie']
-    app_key = cookie_get(c, 'appKey')
-    place_id = cookie_get(c, 'placeId')
-    ls = cookie_get(c, 'ls')                       # 形如 4644...9814-1
-    li = ls.rsplit('-', 1)[0] if '-' in ls else ls
-    plan_id = acc.get('plan_id') or DEFAULT_PLAN_ID
-    # 尾部两参数名随机（orcow/ssm, slulg/ggm, djqtt/aco...），与 Cookie 会话绑定
-    # 存放在 Cookie 串的 _ref_extra 项里，格式：_ref_extra=slulg=xxx&ggm=yyy
-    ref_extra = (os.environ.get('XL_REF_EXTRA') or '').strip() or acc.get('ref_extra', '')
-    return ('%s/saas_marketing_signin.html?appKey=%s&placeId=%s&activityPlanId=%s'
-            '&applicationId=11&li=%s&hi=xmps&channelType=1043&platformEnv=4'
-            '&devVersion=DV100&%s'
-            % (HOST, app_key, place_id, plan_id, li, ref_extra))
+    items = sorted(params.items(), key=lambda x: x[0])
+    buf = ''
+    for k, v in items:
+        buf += json.dumps(v, separators=(',', ':')) if isinstance(v, (dict, list)) else str(v)
+    return hashlib.md5((buf + SIGN_SALT).encode('utf-8')).hexdigest()
 
 
 def build_headers(acc, sign_params, xm_token='', json_body=False, function_id='0'):
     h = {
         'User-Agent': UA,
-        'Accept': 'application/json, text/plain, */*',
-        'Accept-Language': 'zh-CN,zh-Hans;q=0.9',
-        'Referer': build_referer(acc),
-        'Origin': HOST,
-        'Cookie': acc['cookie'],
-        'functionId': str(function_id),
+        'Accept': 'application/json',
+        'Referer': acc.get('referer') or ('%s/' % HOST),
         'nonceStr': sign_params['nonceStr'],
         'xmTimestamp': str(sign_params['xmTimestamp']),
         'xmSign': xm_sign(sign_params),
+        'functionId': str(function_id),
     }
-    if json_body:
-        h['Content-Type'] = 'application/json'      # POST 必需，否则服务端不并入 body 算签名
     if xm_token:
         h['xmToken'] = xm_token
+    if json_body:
+        h['Content-Type'] = 'application/json'
     return h
 
 
 # ==================== 接口 ====================
 def api_get(acc, path, query=None, xm_token='', function_id='0'):
-    query = dict(query or {})
-    sp = dict(query)
-    # 前端规则：GET 签名剔除 functionId，但它要单独放 header
-    sp.pop('functionId', None)
-    sp['nonceStr'] = gen_nonce()
-    sp['xmTimestamp'] = int(time.time() * 1000)
-    if str(function_id) == '0' and query.get('functionId'):
-        function_id = str(query['functionId'])
-    url = HOST + path
-    if query:
-        url += '?' + '&'.join('%s=%s' % (k, v) for k, v in query.items())
+    q = dict(query or {})
+    ts = int(time.time() * 1000)
+    nonce = gen_nonce()
+    sign_params = dict(q)
+    sign_params['nonceStr'] = nonce
+    sign_params['xmTimestamp'] = ts
+    q['nonceStr'] = nonce
+    q['xmTimestamp'] = ts
+    url = '%s%s?%s' % (HOST, path, urllib.parse.urlencode(q))
+    r = requests.get(url, headers=build_headers(acc, sign_params, xm_token, function_id=function_id),
+                     cookies=acc.get('_cookies'), timeout=20)
     try:
-        r = requests.get(url, headers=build_headers(acc, sp, xm_token,
-                                                   function_id=function_id), timeout=20)
         return r.json()
-    except Exception as e:
-        return {'code': '-999', 'desc': '请求异常: %s' % str(e)[:120]}
+    except Exception:
+        return {'code': 'PARSE_ERR', 'desc': r.text[:120]}
 
 
 def api_post(acc, path, payload, xm_token='', function_id='0'):
-    """POST 签名顺序很重要：先取 xmToken 并入参，再算 xmSign"""
-    sp = dict(payload)
-    sp['nonceStr'] = gen_nonce()
-    sp['xmTimestamp'] = int(time.time() * 1000)
+    ts = int(time.time() * 1000)
+    nonce = gen_nonce()
+    body = json.dumps(payload, separators=(',', ':'), ensure_ascii=False)
+    sign_params = dict(payload)
+    sign_params['nonceStr'] = nonce
+    sign_params['xmTimestamp'] = ts
     if xm_token:
-        sp['xmToken'] = xm_token          # 必须在 xmSign 之前放进去
+        sign_params['xmToken'] = xm_token
+    url = '%s%s?nonceStr=%s&xmTimestamp=%d' % (HOST, path, nonce, ts)
+    r = requests.post(url, data=body.encode('utf-8'),
+                      headers=build_headers(acc, sign_params, xm_token, json_body=True,
+                                            function_id=function_id),
+                      cookies=acc.get('_cookies'), timeout=20)
     try:
-        r = requests.post(HOST + path, headers=build_headers(acc, sp, xm_token, json_body=True, function_id=function_id),
-                          data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
-                          timeout=20)
         return r.json()
-    except Exception as e:
-        return {'code': '-999', 'desc': '请求异常: %s' % str(e)[:120]}
+    except Exception:
+        return {'code': 'PARSE_ERR', 'desc': r.text[:120]}
 
 
 def get_xm_token(acc):
-    """换取 xmToken（POST 签名需要）
-       tokenSign = MD5(li + nonceStr + timestamp + token盐)
-    """
     c = acc['cookie']
     ls = cookie_get(c, 'ls')
     li = ls.rsplit('-', 1)[0] if '-' in ls else ls
     ts = int(time.time() * 1000)
     nonce = gen_nonce()
-    token_sign = hashlib.md5(
-        ('%s%s%s%s' % (li, nonce, ts, TOKEN_SALT)).encode('utf-8')).hexdigest()
-    # 必须手动构造：tokenSign 与 query 里的 timestamp/nonceStr 必须严格一致，
-    # 走 api_get 会重新生成 nonceStr/xmTimestamp 导致 tokenSign 对不上
-    url = ('%s/xm/token/getUserToken?timestamp=%d&nonceStr=%s&tokenSign=%s'
-           % (HOST, ts, nonce, token_sign))
+    token_sign = hashlib.md5(('%s%s%s%s' % (li, nonce, ts, TOKEN_SALT)).encode('utf-8')).hexdigest()
+    url = '%s/xm/token/getUserToken?timestamp=%d&nonceStr=%s&tokenSign=%s' % (HOST, ts, nonce, token_sign)
     try:
-        r = requests.get(url, headers=build_headers(acc, {'nonceStr': nonce, 'xmTimestamp': ts}),
-                         timeout=20)
+        h = build_headers(acc, {'nonceStr': nonce, 'xmTimestamp': ts})
+        r = requests.get(url, headers=h, cookies=acc.get('_cookies'), timeout=20)
         j = r.json()
     except Exception as e:
         log('   ⚠️ 获取 xmToken 异常：%s' % str(e)[:60])
@@ -258,31 +267,14 @@ def get_xm_token(acc):
 
 
 
-def probe_host(acc):
-    """探测可用域名：小满每个实例后缀不同（l077/ohpk/...），
-       用 sign/getConfig 返回 code=0 判断哪个通"""
-    global HOST
-    for cand in HOST_CANDIDATES:
-        if cand == HOST:
-            continue
-        old = HOST
-        HOST = cand
-        try:
-            r = api_get(acc, '/sign/getConfig', {'curDate': time.strftime('%Y-%m-%d')})
-            if str(r.get('code')) == '0':
-                log('   🌐 切换域名: %s' % cand.split('//')[1].split('-')[0][-4:])
-                return
-        except Exception:
-            pass
-        HOST = old
-
 
 # ==================== 业务 ====================
 def get_config(acc, today):
-    return api_get(acc, '/sign/getConfig', {'curDate': today})
+    return api_get(acc, '/activity/function/getConfig')
 
 
 def get_activity_config(acc):
+    """活动配置 = getConfig（返回 activityTitle / playBeginTime / playEndTime）"""
     j = api_get(acc, '/activity/function/getConfig')
     if isinstance(j, dict):
         j['_plan_id'] = acc.get('plan_id') or DEFAULT_PLAN_ID
@@ -290,60 +282,119 @@ def get_activity_config(acc):
 
 
 def do_sign(acc, today, xm_token=None):
-    """xm_token 为 None 时在签名前即时获取（顺序必须：取 token → 并入参 → 算签名）"""
-    if xm_token is None:
+    if not xm_token:
         xm_token = get_xm_token(acc)
-    return api_post(acc, '/sign/action', {'patchDate': today}, xm_token)
+    payload = {'patchDate': today}
+    return api_post(acc, '/sign/action', payload, xm_token=xm_token)
+
+
+def extract_prizes(data):
+    """从签到返回里提取奖品名称列表"""
+    prizes = []
+    if not isinstance(data, dict):
+        return prizes
+
+    def add(v):
+        if v and isinstance(v, str) and v.strip() and v not in prizes:
+            prizes.append(v.strip())
+
+    # actionResult.actionAward.rewardList
+    ar = data.get('actionResult') or {}
+    award = ar.get('actionAward') or {}
+    for rw in (award.get('rewardList') or []):
+        if isinstance(rw, dict):
+            add(rw.get('prizeName') or rw.get('name') or rw.get('prizeTitle'))
+
+    # mcPrizeInfo（社群券之类）
+    mc = data.get('mcPrizeInfo') or {}
+    if isinstance(mc, dict):
+        add(mc.get('prizeName') or mc.get('prizeTitle') or mc.get('name'))
+
+    # 直接字段兜底
+    for k in ('prizeName', 'awardName', 'rewardName', 'prizeTitle'):
+        add(data.get(k))
+
+    # rewards_list / rewardList
+    for key in ('rewardList', 'rewards_list', 'awardList'):
+        for rw in (data.get(key) or []):
+            if isinstance(rw, dict):
+                add(rw.get('prizeName') or rw.get('name') or rw.get('title'))
+
+    return prizes
 
 
 def parse_sign_result(j):
-    """返回 (是否成功, 今日是否已签, 奖品列表)"""
-    if str(j.get('code')) != '0':
-        return False, False, []
-    data = j.get('data') or {}
-    prizes = []
-    ar = (data.get('actionResult') or {}).get('actionAward') or {}
-    for p in (ar.get('rewardList') or []):
-        prizes.append({
-            'name': p.get('prizeName') or p.get('prizeTitle') or '未知奖品',
-            'desc': p.get('prizeDesc') or '',
-        })
-    return True, bool(data.get('todaySigned')), prizes
+    code = str(j.get('code'))
+    desc = j.get('desc') or ''
+    if code == '0':
+        d = j.get('data') or {}
+        return True, d, ''
+    if '已签' in desc or '重复' in desc or code in ('4000026',):
+        return False, None, '今日已签到'
+    return False, None, desc or code
 
 
 def count_signed(acc, today):
-    """本月已签到天数"""
-    j = get_config(acc, today)
-    if str(j.get('code')) != '0':
-        return None
-    dates = (j.get('data') or {}).get('dateInfoList') or []
-    return len([d for d in dates
-                if d.get('curDate', '') <= today and d.get('signStatus') not in (4, None)])
+    """返回 (已签天数, 今日是否已签, 错误)"""
+    r = api_get(acc, '/sign/getConfig', {'curDate': today})
+    if str(r.get('code')) != '0':
+        return None, None, r.get('desc')
+    d = r.get('data') or {}
+    cnt = d.get('signedDays')
+    if cnt is None:
+        cnt = sum(1 for it in (d.get('dateInfoList') or []) if it.get('signStatus') in (1, 2))
+    # 今日状态：signStatus=1 表示已签
+    today_signed = None
+    for it in (d.get('dateInfoList') or []):
+        if it.get('curDate') == today:
+            today_signed = (it.get('signStatus') == 1)
+            break
+    if today_signed is None and d.get('curSignStatus') is not None:
+        today_signed = (d.get('curSignStatus') == 1)
+    return cnt, today_signed, None
 
 
 # ==================== 单账号 ====================
 def run_account(acc):
+    global HOST
     today = time.strftime('%Y-%m-%d')
     out = {'name': acc['name'], 'ok': False, 'already': False,
            'prizes': [], 'error': None, 'days': None}
 
     log('👤 账号：%s' % acc['name'])
-    log('   Cookie：%s' % mask(acc['cookie']))
 
-    probe_host(acc)
+    # ========== 自动续期 ==========
+    if acc.get('mode') == 'entry':
+        log('🔄 自动续期会话（访问入口）...')
+        rs = refresh_session(acc['entry'])
+        if not rs['ok']:
+            out['error'] = '会话续期失败：%s' % rs['err']
+            log('   ❌ %s' % out['error'])
+            return out
+        acc['cookie'] = rs['cookie']
+        acc['referer'] = rs.get('page_url', '')
+        acc['_cookies'] = rs.get('cookie_dict') or {}
+        HOST = rs['host']
+        log('   ✅ 新会话已签发')
+        log('   🌐 域名：%s' % HOST.split('//')[1])
+        log('   🔑 li：%s' % mask(rs['li']))
+        if rs.get('plan_id'):
+            acc['plan_id'] = rs['plan_id']
+            log('   🆔 activityPlanId：%s' % rs['plan_id'])
+
     log('')
 
-    # 1. 校验登录态（跑一次带签名的 getConfig）
+    # 1. 校验登录态
     log('🔐 [1/4] 校验登录态')
     cfg = get_config(acc, today)
     if str(cfg.get('code')) != '0':
-        out['error'] = 'Cookie 失效或签名异常：%s' % (cfg.get('desc') or cfg.get('code'))
+        out['error'] = '会话异常：%s' % (cfg.get('desc') or cfg.get('code'))
         log('   ❌ %s' % out['error'])
         return out
     log('   ✅ 登录有效')
     log('')
 
-    # 2. 活动信息 + 有效期/名称核对
+    # 2. 活动信息
     log('📋 [2/4] 活动信息')
     ac = get_activity_config(acc)
     if str(ac.get('code')) != '0':
@@ -357,154 +408,197 @@ def run_account(acc):
     end = str(d.get('playEndTime') or '')[:10]
     log('   🎯 %s' % (title or '-'))
     log('   📅 %s ~ %s' % (begin or '-', end or '-'))
-    log('   🆔 activityPlanId = %s' % (ac.get('_plan_id') or DEFAULT_PLAN_ID))
 
-    # ② 名称关键字核对（活动换月时能及时报警）
     if ACTIVITY_KEYWORD and ACTIVITY_KEYWORD not in title:
-        out['error'] = '活动已变更（当前「%s」不含关键字「%s」），请更新 XL_PLAN_ID' % (
-            title or '未知', ACTIVITY_KEYWORD)
-        log('   ⚠️ %s' % out['error'])
+        out['error'] = '活动名不符（期望含「%s」，实际「%s」）' % (ACTIVITY_KEYWORD, title)
+        log('   ❌ %s' % out['error'])
         return out
 
-    # ③ 活动有效期核对
-    if end and today > end:
-        out['error'] = '活动已结束（%s）' % end
-        log('   ⚠️ %s' % out['error'])
-        return out
-    if begin and today < begin:
-        out['error'] = '活动未开始（%s）' % begin
-        log('   ⚠️ %s' % out['error'])
-        return out
-    remain = d.get('remainSeconds')
-    if isinstance(remain, int) and remain > 0:
-        log('   ⏳ 剩余 %d 天' % (remain // 86400))
+    # 月份校验：活动名通常形如「12月签到」，与本机月份对不上就提示重抓
+    try:
+        m_act = re.search(r'(\d{1,2})\s*月', title)
+        cur_month = int(time.strftime('%m'))
+        cur_year = time.strftime('%Y')
+        if m_act:
+            act_month = int(m_act.group(1))
+            if act_month != cur_month:
+                log('   ⚠️  活动名「%s」与当前月份（%d月）不符' % (title, cur_month))
+                log('   ⚠️  可能已换月，若签到报「页面已变化」，请重新抓入口 URL')
+        # 活动已结束也提示
+        if end and end < time.strftime('%Y-%m-%d'):
+            log('   ⚠️  活动已于 %s 结束，需要重新抓入口 URL' % end)
+    except Exception:
+        pass
+
     log('')
 
-    # 3. 取 xmToken
-    log('🔑 [3/4] 获取 xmToken')
-    xm_token = get_xm_token(acc)
-    if xm_token:
-        log('   ✅ %s' % mask(xm_token))
+    # 3. 签到前状态
+    log('📊 [3/4] 签到前状态')
+    cnt, today_signed, err = count_signed(acc, today)
+    if err:
+        log('   ⚠️ 统计失败：%s' % err)
+    else:
+        log('   当前周期已签 %s 天' % cnt)
+        out['days'] = cnt
+
+    # 今日已签 → 直接结束（服务端对重复签到返回误导性的 -1 页面已变化）
+    if today_signed:
+        out['already'] = True
+        log('   ℹ️  今日已签到，跳过')
+        log('')
+        return out
     log('')
 
     # 4. 签到
-    log('📅 [4/4] 执行签到')
-    res = do_sign(acc, today, None)
-    ok, already, prizes = parse_sign_result(res)
-
-    if not ok:
-        desc = str(res.get('desc') or '')
-        if '已签' in desc or '重复' in desc:
-            out['ok'] = True
-            out['already'] = True
-            log('   ℹ️ 今日已签到')
-        else:
-            out['error'] = desc or ('code=%s' % res.get('code'))
-            log('   ❌ 签到失败：%s' % out['error'])
-            return out
-    else:
+    log('✍️  [4/4] 执行签到')
+    sr = do_sign(acc, today)
+    ok, data, msg = parse_sign_result(sr)
+    if ok:
         out['ok'] = True
-        if already and not prizes:
-            out['already'] = True
-            log('   ℹ️ 今日已签到（无需重复）')
+        prizes = extract_prizes(data)
+        out['prizes'].extend(prizes)
+        if prizes:
+            log('   ✅ 签到成功  奖品：%s' % '、'.join(prizes))
         else:
-            log('   ✅ 签到成功')
-        out['prizes'] = prizes
-        for p in prizes:
-            log('   🎁 %s' % p['name'])
-            if p['desc']:
-                log('      %s' % p['desc'])
-        if not prizes:
-            log('   🎁 本次未返回新奖品')
+            log('   ✅ 签到成功（未返回具体奖品名）')
+            if isinstance(data, dict):
+                log('   返回体：%s' % json.dumps(data, ensure_ascii=False)[:400])
+    elif '页面已发生' in str(msg) or '页面已变化' in str(msg):
+        # 服务端对重复签到返回 -1，再查一次状态确认
+        cnt_x, signed_x, _ = count_signed(acc, today)
+        if signed_x:
+            out['already'] = True
+            log('   ℹ️  今日已签到（服务端返回 -1，复查确认已签）')
+            out['days'] = cnt_x
+        else:
+            out['error'] = '签到失败：%s' % msg
+            log('   ❌ %s' % out['error'])
+    elif msg == '今日已签到':
+        out['already'] = True
+        log('   ℹ️  今日已签到')
+    else:
+        out['error'] = '签到失败：%s' % msg
+        log('   ❌ %s' % out['error'])
 
-    time.sleep(1.2)
-    out['days'] = count_signed(acc, today)
-    if out['days'] is not None:
-        log('   📊 本月累计签到：%d 天' % out['days'])
+    # 签到后复查
+    time.sleep(1.5)
+    cnt2, _, _ = count_signed(acc, today)
+    if cnt2 is not None:
+        out['days'] = cnt2
+        log('   签到后已签 %s 天' % cnt2)
 
     return out
 
 
 # ==================== 推送 ====================
-NOTIFY_TITLE = '好想来签到 🍬'
-
-
 def notify(title, content, timeout=15):
-    key = os.environ.get('QYWX_KEY') or ''
-    if not key:
-        log('⚠️ 未配置 QYWX_KEY，跳过推送')
+    """推送：优先 QYWX_KEY 企业微信机器人；否则尝试青龙 notify.py"""
+    key = (os.environ.get('QYWX_KEY') or '').strip()
+    if key:
+        body = {'msgtype': 'text',
+                'text': {'content': '🔔 %s\n%s\n%s\n\n推送时间：%s' % (
+                    title, '-' * 20, content, time.strftime('%m-%d %H:%M:%S'))}}
+        try:
+            r = requests.post(
+                'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=%s' % key,
+                data=json.dumps(body, ensure_ascii=False).encode('utf-8'),
+                headers={'Content-Type': 'application/json'}, timeout=timeout)
+            j = r.json()
+            if j.get('errcode') == 0:
+                log('🚀 推送成功')
+                return True
+            log('❌ 推送失败：%s' % j.get('errmsg'))
+        except Exception as e:
+            log('💥 推送异常：%s' % e)
         return False
-    body = {'msgtype': 'text',
-            'text': {'content': '🔔 %s\n%s\n%s\n\n统计时间：%s' % (
-                title, '-' * 20, content, time.strftime('%m-%d %H:%M:%S'))}}
+
+    # 兜底：青龙自带的 sendNotify.py
     try:
-        r = requests.post('https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=%s' % key,
-                          data=json.dumps(body, ensure_ascii=False).encode('utf-8'),
-                          headers={'Content-Type': 'application/json'}, timeout=timeout)
-        j = r.json()
-        if j.get('errcode') == 0:
-            log('🚀 推送成功')
-            return True
-        log('❌ 推送失败：%s' % j.get('errmsg'))
+        import importlib.util
+        for cand in ['./sendNotify.py', '/ql/data/scripts/sendNotify.py',
+                     os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sendNotify.py')]:
+            if os.path.exists(cand):
+                spec = importlib.util.spec_from_file_location('sendNotify', cand)
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                mod.sendNotify(title, content)
+                log('🚀 推送成功（青龙 notify.py）')
+                return True
     except Exception as e:
-        log('💥 推送异常：%s' % e)
+        log('⚠️ 青龙推送失败：%s' % str(e)[:80])
+
+    log('⚠️ 未配置 QYWX_KEY，且未找到 sendNotify.py，跳过推送')
     return False
 
 
 def build_report(results):
-    if not results:
-        return ''
-    lines = ['【好想来零食乐园 · 签到】']
+    lines = []
     for r in results:
-        if r.get('error'):
-            lines.append('❌ %s：%s' % (r['name'], r['error']))
-            continue
-        lines.append('%s  ✅ %s' % (r['name'], '今日已签' if r.get('already') else '签到成功'))
-        if r.get('prizes'):
-            for p in r['prizes']:
-                lines.append('   🎁 %s' % p['name'])
-                if p.get('desc'):
-                    lines.append('      %s' % p['desc'])
+        if r['ok']:
+            st, word = '✅', '签到成功'
+        elif r.get('already'):
+            st, word = 'ℹ️', '今日已签'
         else:
-            lines.append('   🎁 本次无新奖品')
+            st, word = '❌', '签到失败'
+
+        line = '%s %s  %s' % (st, r['name'], word)
+
         if r.get('days') is not None:
-            lines.append('   📊 本月累计 %s 天' % r['days'])
-    return '\n'.join(lines)
+            line += '\n   周期累计：%d 天' % r['days']
+
+        if r.get('prizes'):
+            line += '\n   🎁 奖励：%s' % '、'.join(r['prizes'])
+        elif r.get('ok'):
+            line += '\n   🎁 奖励：已领取（详情见高德/微信卡包）'
+
+        if r.get('error'):
+            line += '\n   ⚠️ %s' % r['error']
+        lines.append(line)
+
+    head = '📅 %s' % time.strftime('%Y-%m-%d')
+    return head + '\n\n' + '\n\n'.join(lines)
 
 
 # ==================== 主流程 ====================
 def main():
-    global _ACC
     if not ENABLED:
-        log('⏸️ 已通过 XL_ENABLED 关闭，本次跳过')
+        print('⏸️  XL_ENABLED 已关闭，跳过')
         return
 
-    entries = parse_entries()
-    if not entries:
-        log('未设置或格式错误：%s = 备注#Cookie' % ENV_NAME)
+    accounts = parse_entries()
+    if not accounts:
+        print('❌ 未配置变量 %s' % ENV_NAME)
+        print('   格式：备注#入口URL')
+        print('   例  ：糖果块儿#https://p9156316293705-saas.bx-index.meta-huanxuan.com/xm/activity/place/...')
         return
 
-    log('共 %d 个账号' % len(entries))
+    print('=' * 60)
+    print('好想来签到 · 自动续期版 v2.0')
+    print('账号数：%d' % len(accounts))
+    print('=' * 60)
+
     results = []
-    for i, e in enumerate(entries):
-        acc = dict(e)
+    for acc in accounts:
+        global _ACC
         _ACC = acc
-        log('=' * 50)
-        log('📱 账号 %d/%d' % (i + 1, len(entries)))
-        log('=' * 50)
+        print('')
         try:
             results.append(run_account(acc))
-        except Exception as ex:
-            log('❌ 执行异常：%s' % ex)
-            results.append({'name': acc['name'], 'error': str(ex)[:80]})
-        if i < len(entries) - 1:
-            time.sleep(3)
+        except Exception as e:
+            print('   💥 异常：%s' % str(e)[:120])
+            results.append({'name': acc['name'], 'ok': False, 'already': False,
+                            'prizes': [], 'error': str(e)[:80], 'days': None})
+        time.sleep(2)
 
     text = build_report(results)
-    print('\n' + '=' * 50)
+    print('')
+    print('=' * 60)
+    print('执行汇总')
+    print('=' * 60)
     print(text)
-    print('=' * 50)
-    notify(NOTIFY_TITLE, text)
+    print('=' * 60)
+
+    notify('好想来签到', text)
 
 
 if __name__ == '__main__':
