@@ -281,7 +281,27 @@ def get_activity_config(acc):
     return j
 
 
-def do_sign(acc, today, xm_token=None):
+def prepare_page(acc):
+    """模拟进入活动页（关键！）
+    服务端要求：先调 handleTask 登记「已进入活动」，否则 sign/action 返回
+    -1 页面已发生变化，请重新进入活动（误导性提示）。
+    实测 2026-12-07：加这一步后签到从 -1 变为 code 0 成功。
+    """
+    try:
+        r1 = api_post(acc, '/activity/function/task/handleTask', {})
+        time.sleep(0.8)
+        r2 = api_post(acc, '/behavior/log', {'behaviorId': 1011000})
+        time.sleep(0.5)
+        log('   🚪 进入活动页标记：%s / %s' % (r1.get('desc'), r2.get('desc')))
+        return str(r1.get('code')) == '0'
+    except Exception as e:
+        log('   ⚠️ 进入活动页失败：%s' % str(e)[:60])
+        return False
+
+
+def do_sign(acc, today, xm_token=None, prepared=False):
+    if not prepared:
+        prepare_page(acc)
     if not xm_token:
         xm_token = get_xm_token(acc)
     payload = {'patchDate': today}
