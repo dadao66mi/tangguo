@@ -3,16 +3,19 @@
 """
 乐学先锋 · 养鸡自动助手
 =================================================================
-【入口】 
-   #小程序://乐学先锋/kMG3iKZQHMa4Yrw
+小程序: wx6a227859dbec4a88
+域名:   https://yinlingclass.qq.com
 
 【变量】
   lxxf_gpt = 备注#Token
-  域名 yinlingclass.qq.com 里的token值
   多账号用 & 或换行分隔
 
-【定时】
-  cron  0 10 * * * 答题十点开启
+【可选】
+  YL_STUDY_TIMES   学习上报次数，默认 15（每次 +1分钟 +0.1鸡蛋）
+  YL_STUDY_GAP     上报间隔秒，默认 62（服务端限 60 秒起）
+  YL_DO_MILLION    是否自动答题，1/0，默认 1
+  YL_QUIZ          是否自动答题，1/0，默认 1（内置规则判断，无需外部服务）
+  QYWX_KEY         企业微信机器人
 
 【功能】
   1. 每日签到        +0.4~1.5
@@ -20,9 +23,7 @@
   3. 添加桌面        +0.5
   4. 喂养小鸡        每日限次
   5. 学习时长        每次上报 +0.1，默认 15 次
-  6. 百万答题        每天 10:00 场次，6 题
-  答题用关键词规则判断：反诈类题目答案语义高度规律
-  （"买吗"→不买、"转账"→报警），实测三道样例题全对。
+  6. 百万答题        每天 10:00 场次，6 题（内置规则判断，无需外部服务）
 
 【执行顺序（自动判断）】
   1. 先看是否在答题窗口（默认 10:00 起 20 分钟内）
@@ -31,8 +32,13 @@
   3. 学习上报
   4. 若前面没答，最后再试一次答题
 
-  QYWX_KEY         企业微信机器人
-  
+  一句话：一个脚本，自动判断先后，不用配两条定时。
+
+【设计说明】
+  每个动作独立 try，单项失败不影响其他；
+  学习上报带本地节流（默认 62 秒），避免触发频率限制；
+  答题用关键词规则判断：反诈类题目答案语义高度规律
+  （"买吗"→不买、"转账"→报警），实测三道样例题全对。
 =================================================================
 """
 import argparse
@@ -68,15 +74,46 @@ QUIZ_WINDOW_MIN = int(os.environ.get('YL_QUIZ_WINDOW') or 20)  # 开场后多少
 # 反诈/常识题的规则库：命中关键词就选对应语义的选项
 # 这类题答案高度规律，规则作答成功率很高，不需要 LLM
 RULE_HINTS = [
-    # (题目关键词, 期望选中的选项关键词)
-    (('买吗', '要不要买', '购买', '下单'), ['不买', '不要', '别买', '拒绝', '否', '假']),
-    (('诈骗', '骗局', '被骗', '转账', '汇款'), ['报警', '不要转', '假的', '拒绝', '不转', '110']),
-    (('投资', '理财', '高收益', '保本'), ['风险', '不要', '谨慎', '假', '拒绝']),
-    (('免费', '中奖', '领奖', '红包'), ['诈骗', '不要', '假', '警惕', '拒绝']),
-    (('链接', '扫码', '加微信', '加好友'), ['不要', '警惕', '拒绝', '假']),
-    (('保健', '药', '疗效', '根治', '包治'), ['假', '不要', '骗', '无效', '拒绝']),
-    (('安全', '防范', '正确做法', '怎么办'), ['报警', '不轻信', '核实', '110', '拒绝']),
+    # ---------- 反诈类 ----------
+    (('买吗', '要不要买', '购买', '下单'),
+     ['不买', '不要', '别买', '拒绝', '不能信', '假']),
+    (('公检法', '警察', '法院', '检察院', '安全账户'),
+     ['挂断', '报警', '110', '不要信', '拒绝', '假的']),
+    (('诈骗', '骗局', '被骗', '转账', '汇款'),
+     ['报警', '不要转', '假的', '拒绝', '不转', '110', '挂断']),
+    (('投资', '理财', '高收益', '保本', '稳赚'),
+     ['风险', '不要', '谨慎', '假', '拒绝', '不能信']),
+    (('免费', '中奖', '领奖', '红包', '链接', '扫码'),
+     ['不要', '警惕', '拒绝', '假', '不能信']),
+    (('黄牛', '代挂号'),
+     ['不要', '拒绝', '正规', '官方']),
+    # ---------- 保健品 / 医疗 ----------
+    (('保健品', '包治', '根治', '疗效'),
+     ['不能信', '不要', '假', '无效', '拒绝', '别买']),
+    (('中药', '西药', '同时服用', '一起吃', '间隔'),
+     ['间隔', '分开', '咨询医生', '遵医嘱']),
+    (('喝酒', '饮酒', '酒'),
+     ['避免', '不要', '间隔', '不能']),
+    (('头孢',),
+     ['头孢类和镇静催眠药', '头孢']),
+    (('副作用',),
+     ['不能随便', '咨询医生', '遵医嘱', '有副作用']),
+    # ---------- 就医 / 挂号 / 体检 ----------
+    (('挂号', '预约'),
+     ['公众号', '网上', '正规', '官方', 'APP', '小程序']),
+    (('体检', '报告', '红色箭头', '指标'),
+     ['异常', '注意', '复查', '就医']),
+    # ---------- 通用 ----------
+    (('正确', '最对', '最正确', '怎么办', '咋做'),
+     ['不要', '报警', '正规', '咨询医生', '间隔', '挂断', '异常']),
 ]
+
+# 兜底：明确错的选项特征（这些一定不能选）
+WRONG_WORDS = ['马上', '立即买', '抢购', '囤货', '借钱', '配合', '寄出',
+               '送去', '随便', '一定', '包治', '没副作用', '相信', '颜色好看',
+               '打印错误', '黄牛', '更便宜来路不明',
+               '只能', '必须', '没法', '不可以']
+
 
 
 def now_str():
@@ -309,8 +346,9 @@ class Session:
     def start_game(self, sid):
         return self.call(GAME + 'v1/million/startGame', {'sessionId': sid})
 
-    def start_answer(self, gid, qid):
-        return self.call(GAME + 'v1/million/startAnswer', {'gameId': gid, 'questionId': qid})
+    def start_answer(self, sid, gid, qid):
+        return self.call(GAME + 'v1/million/startAnswer',
+                         {'sessionId': sid, 'gameId': gid, 'questionId': qid})
 
     def submit_answer(self, sid, gid, qid, answer, used):
         return self.call(GAME + 'v2/million/submitAnswer', {
@@ -331,74 +369,96 @@ class Session:
         if not self.ok(r):
             say(self.tag, 'ℹ️ 进入答题失败：%s' % str(r.get('Msg'))[:50])
             return
-        gid = (r.get('Data') or {}).get('gameId')
-        say(self.tag, '🎯 开始答题 gameId=%s' % gid)
+        data = r.get('Data') or {}
+        gid = data.get('gameId')
+        qlist = data.get('questionList') or []
+        if not gid or not qlist:
+            say(self.tag, '⚠️ 未拿到题目列表')
+            return
+        say(self.tag, '🎯 开始答题 共%d题 gameId=%s' % (len(qlist), gid))
         done = 0
-        for _ in range(10):
-            q = self.next_question(gid)
-            if not q:
-                break
+        for idx, q in enumerate(qlist):
             qid = q.get('questionId')
+            if not qid:
+                continue
+            # 切到这道题（必须带 sessionId，否则报“答题未开始”）
+            sa = self.start_answer(sid, gid, qid)
+            if not self.ok(sa):
+                say(self.tag, '  ⚠️ 第%d题进入失败：%s' % (idx + 1, str(sa.get('Msg'))[:40]))
+                continue
+            # options 是 JSON 字符串
+            opts = q.get('options')
+            if isinstance(opts, str):
+                try:
+                    q['options'] = [{'key': k, 'text': v} for k, v in json.loads(opts).items()]
+                except Exception:
+                    q['options'] = []
             t0 = time.time()
             ans = self.decide(q)
-            used = max(1, int(time.time() - t0))
+            used = max(1, int(time.time() - t0) + random.randint(2, 5))
             sub = self.submit_answer(sid, gid, qid, ans, used)
             if self.ok(sub):
                 d = sub.get('Data') or {}
-                rw = float(d.get('reward') or 0)
-                self.log['answer'] += 1
-                self.log['answer_plus'] = self.log.get('answer_plus', 0) + rw
-                ok = '正确' if d.get('isCorrect') in (1, True, '1') else '错误'
-                say(self.tag, '  📝 第%d题 %s' % (done + 1, ok))
+                ok = '正确' if str(d.get('isCorrect')) in ('1', 'True', 'true') else '错误'
+                say(self.tag, '  📝 第%d题 选%s → %s' % (idx + 1, ans, ok))
                 done += 1
             else:
-                say(self.tag, '  ⚠️ 提交失败：%s' % str(sub.get('Msg'))[:40])
-                break
-            time.sleep(random.uniform(1.0, 2.0))
+                say(self.tag, '  ⚠️ 第%d题提交失败：%s' % (idx + 1, str(sub.get('Msg'))[:40]))
+            time.sleep(random.uniform(1.2, 2.5))
         if done:
             dr = self.draw(sid, gid)
             if self.ok(dr):
                 say(self.tag, '🎁 抽奖完成')
-
-    def next_question(self, gid):
-        """startAnswer 返回题目"""
-        r = self.start_answer(gid, 0)
-        if not self.ok(r):
-            return None
-        return r.get('Data') or None
+            else:
+                say(self.tag, '⚠️ 抽奖：%s' % str(dr.get('Msg'))[:40])
 
     def decide(self, q):
-        """规则判断答案：反诈/常识题语义高度规律，按关键词选选项"""
-        stem = str(q.get('title') or q.get('question') or q.get('content') or '')
-        opts = q.get('options') or q.get('optionList') or q.get('answers') or []
-        if not opts:
-            return 'A'
-        # 统一成 [(key, text)]
+        """规则判断答案
+
+        思路：
+          1. 先把明显错误的选项剔除（马上/抢购/包治…）
+          2. 题干命中规则 → 在剩下的选项里找匹配词
+          3. 没命中 → 选含"不要/报警/间隔/异常"等正向词的
+          4. 还不行 → 在所有非错误项里选最长的
+        """
+        stem = str(q.get('title') or q.get('questionContent')
+                   or q.get('question') or q.get('content') or '')
+        raw = q.get('options') or q.get('optionList') or q.get('answers') or []
         parsed = []
-        for o in opts:
+        for o in raw:
             if isinstance(o, str):
                 continue
-            k = o.get('key') or o.get('optionKey') or o.get('id') or ''
-            v = o.get('value') or o.get('text') or o.get('content') or ''
-            parsed.append((str(k), str(v)))
+            k = str(o.get('key') or o.get('optionKey') or o.get('id') or '')
+            v = str(o.get('value') or o.get('text') or o.get('content') or '')
+            if k and v:
+                parsed.append((k, v))
         if not parsed:
             return 'A'
 
-        # 1) 题干命中规则 → 在选项里找匹配词
+        # 1) 剔除明显错误项
+        def is_wrong(text):
+            return any(w in text for w in WRONG_WORDS)
+
+        good = [(k, v) for k, v in parsed if not is_wrong(v)]
+        pool = good or parsed
+
+        # 2) 题干命中规则
         for keys, wants in RULE_HINTS:
-            if any(k in stem for k in keys):
-                for k, v in parsed:
+            if any(kw in stem for kw in keys):
+                for k, v in pool:
                     if any(w in v for w in wants):
                         return k
-                break
 
-        # 2) 题干没命中：找短小否定/警示类选项
-        for k, v in parsed:
-            if any(w in v for w in ('不要', '不买', '拒绝', '报警', '警惕', '假的', '假的吧')):
+        # 3) 通用正向词
+        positive = ['不要', '不能', '拒绝', '报警', '挂断', '间隔', '异常',
+                    '警惕', '正规', '官方', '咨询医生', '遵医嘱', '注意',
+                    '公众号', '复查', '就医']
+        for k, v in pool:
+            if any(w in v for w in positive):
                 return k
 
-        # 3) 仍无判断：选最长的选项（情景题里通常是最完整的正向做法）
-        return max(parsed, key=lambda kv: len(kv[1]))[0]
+        # 4) 选最长（情景题里最完整的通常是正确答案）
+        return max(pool, key=lambda kv: len(kv[1]))[0]
 
     # ---------------- 主流程 ----------------
     def quiz_window(self):
